@@ -24,6 +24,10 @@ const (
 
 	// DocRoot is the root URL for online documentation.
 	DocRoot = "https://docs.formae.io/en/latest"
+
+	// NoBannerEnv is the environment variable that suppresses the banner when
+	// set to any non-empty value.
+	NoBannerEnv = "PEL_NO_BANNER"
 )
 
 var (
@@ -69,6 +73,9 @@ func ClearScreen() {
 // clean. This uses IsTerminal(os.Stdout), NOT IsInteractive, because the banner
 // never reads stdin.
 //
+// The banner is also suppressed when PEL_NO_BANNER is set to a non-empty value,
+// for people who want a TTY session without the logo.
+//
 // For CapText the art is already "formae v{version}" — just print it.
 // For braille/graphics, rows is a countRows estimate. Graphics art includes the
 // wordmark as plain newline-separated lines below the image — no cursor escapes.
@@ -94,6 +101,10 @@ func PrintTextBanner() {
 func printBanner(allowGraphics bool) {
 	// Suppression gate: never print a banner when stdout is not a TTY.
 	if !isTerminal(os.Stdout) {
+		return
+	}
+	// Opt-out gate: the user asked for no banner.
+	if os.Getenv(NoBannerEnv) != "" {
 		return
 	}
 

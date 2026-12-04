@@ -61,6 +61,31 @@ func TestPrintBanner_SuppressedNonTTY(t *testing.T) {
 	assert.False(t, detectCalled, "detect should not be called when suppressed")
 }
 
+// TestPrintBanner_SuppressedByEnv verifies that PEL_NO_BANNER suppresses both
+// banner variants on a TTY, and that an empty value does not.
+func TestPrintBanner_SuppressedByEnv(t *testing.T) {
+	origIsTerminal := isTerminal
+	origDetect := detect
+	t.Cleanup(func() {
+		isTerminal = origIsTerminal
+		detect = origDetect
+	})
+
+	isTerminal = func(_ io.Writer) bool { return true }
+	detect = func() logo.Capability { return logo.CapText }
+
+	t.Run("set", func(t *testing.T) {
+		t.Setenv(NoBannerEnv, "1")
+		assert.Empty(t, captureStdout(func() { PrintBanner() }))
+		assert.Empty(t, captureStdout(func() { PrintTextBanner() }))
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		t.Setenv(NoBannerEnv, "")
+		assert.NotEmpty(t, captureStdout(func() { PrintBanner() }))
+	})
+}
+
 // TestPrintBanner_LeadingBlankLine verifies that PrintBanner separates the logo
 // from the previous shell line with a blank line above it — for both the
 // text/braille branch and the graphics branch. Without it the logo renders
