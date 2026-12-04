@@ -60,6 +60,14 @@ var isTerminal = func(w io.Writer) bool {
 	return tui.IsTerminal(w)
 }
 
+// Suppress sets PEL_NO_BANNER for the rest of this process and anything it
+// execs. Commands that build a package manager call it once their own banner
+// is out: when the install tree is root-owned the manager re-execs the CLI
+// under sudo, and the second run would otherwise print the banner again.
+func Suppress() {
+	_ = os.Setenv(NoBannerEnv, "true")
+}
+
 // ClearScreen clears the terminal screen.
 func ClearScreen() {
 	_, _ = fmt.Print("\033[2J")   // Clear screen

@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"github.com/platform-engineering-labs/formae/internal/cli/app"
+	"github.com/platform-engineering-labs/formae/internal/cli/banner"
 	clicmd "github.com/platform-engineering-labs/formae/internal/cli/cmd"
 	"github.com/platform-engineering-labs/formae/internal/cli/tui/components"
 	"github.com/platform-engineering-labs/formae/internal/cli/tui/theme"
@@ -46,6 +47,7 @@ func CleanCmd() *cobra.Command {
 				return err
 			}
 			a.PrintBanner()
+			banner.Suppress()
 
 			orb, err := opsmgr.New(slog.Default(), a.Config.Artifacts.URL, "", true, true)
 			if err != nil {
