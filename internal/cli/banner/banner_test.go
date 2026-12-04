@@ -165,3 +165,26 @@ func TestPrintTextBanner_NeverDrawsGraphics(t *testing.T) {
 	assert.Contains(t, text, "v"+formae.Version, "PrintTextBanner must still show the version")
 	assert.True(t, strings.ContainsRune(text, '⣿') || strings.ContainsAny(text, "⠀⠁⠂⠃⠄⡀⢀⣀"), "PrintTextBanner must draw the braille logo")
 }
+
+// TestSuppress verifies that Suppress sets PEL_NO_BANNER so that this process
+// and anything it execs stop printing the banner.
+func TestSuppress(t *testing.T) {
+	origIsTerminal := isTerminal
+	origDetect := detect
+	t.Cleanup(func() {
+		isTerminal = origIsTerminal
+		detect = origDetect
+	})
+
+	isTerminal = func(_ io.Writer) bool { return true }
+	detect = func() logo.Capability { return logo.CapText }
+
+	// Registers the restore of the variable Suppress is about to set.
+	t.Setenv(NoBannerEnv, "")
+	require.NotEmpty(t, captureStdout(func() { PrintBanner() }))
+
+	Suppress()
+
+	assert.Equal(t, "true", os.Getenv(NoBannerEnv))
+	assert.Empty(t, captureStdout(func() { PrintBanner() }))
+}

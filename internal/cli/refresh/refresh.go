@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/platform-engineering-labs/formae/internal/cli/app"
+	"github.com/platform-engineering-labs/formae/internal/cli/banner"
 	clicmd "github.com/platform-engineering-labs/formae/internal/cli/cmd"
 	"github.com/platform-engineering-labs/formae/internal/cli/config"
 	"github.com/platform-engineering-labs/formae/internal/cli/tui"
@@ -94,6 +95,7 @@ sudo.`,
 				return err
 			}
 			a.PrintBanner()
+			banner.Suppress()
 
 			// orbital's Refresh() always returns nil, logging per-repository
 			// fetch failures at ERROR level instead. Count those so we don't

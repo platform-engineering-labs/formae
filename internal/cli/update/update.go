@@ -13,6 +13,7 @@ import (
 
 	"github.com/platform-engineering-labs/formae/internal/agent"
 	"github.com/platform-engineering-labs/formae/internal/cli/app"
+	"github.com/platform-engineering-labs/formae/internal/cli/banner"
 	clicmd "github.com/platform-engineering-labs/formae/internal/cli/cmd"
 	"github.com/platform-engineering-labs/formae/internal/cli/config"
 	"github.com/platform-engineering-labs/formae/internal/cli/tui"
@@ -170,6 +171,7 @@ func UpdateCmd() *cobra.Command {
 				return err
 			}
 			a.PrintBanner()
+			banner.Suppress()
 
 			var orb *mgr.Manager
 			if len(a.Config.Artifacts.Repositories) > 0 {
@@ -301,6 +303,7 @@ func UpdateListCmd() *cobra.Command {
 				return err
 			}
 			a.PrintBanner()
+			banner.Suppress()
 
 			var orb *mgr.Manager
 			if len(a.Config.Artifacts.Repositories) > 0 {

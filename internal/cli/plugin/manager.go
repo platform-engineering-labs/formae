@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/platform-engineering-labs/formae/internal/cli/banner"
 	"github.com/platform-engineering-labs/formae/internal/opsmgr"
 	apimodel "github.com/platform-engineering-labs/formae/pkg/api/model"
 	pkgmodel "github.com/platform-engineering-labs/formae/pkg/model"
@@ -45,6 +46,9 @@ func NewCLIPluginManager(logger *slog.Logger, repos []pkgmodel.Repository, chann
 	if len(repos) == 0 {
 		return nil, nil
 	}
+	// Every plugin command prints its banner before it gets here, so the sudo
+	// re-exec below must not print a second one.
+	banner.Suppress()
 	orb, err := opsmgr.NewFromRepositories(logger, repos, channel, sudo, writable)
 	if err != nil {
 		return nil, err
