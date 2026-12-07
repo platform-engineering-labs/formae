@@ -34,6 +34,9 @@ var examplesPolicy = map[string]ExamplesPolicy{
 	"gcp":        ExamplesRequired,
 	"k8s":        ExamplesRequired,
 	"auth-basic": ExamplesNone,
+	"oidc":       ExamplesNone,
+	// The bundle's dependency on the formae core package, not a plugin.
+	"formae": ExamplesNone,
 }
 
 // PolicyFor returns the examples policy for a standard-bundle member.
