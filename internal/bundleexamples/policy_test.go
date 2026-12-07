@@ -15,8 +15,10 @@ func TestPolicyClassification(t *testing.T) {
 			t.Fatalf("%q should be ExamplesRequired", m)
 		}
 	}
-	if PolicyFor("auth-basic") != ExamplesNone {
-		t.Fatal("auth-basic should be ExamplesNone")
+	for _, m := range []string{"auth-basic", "oidc", "formae"} {
+		if PolicyFor(m) != ExamplesNone {
+			t.Fatalf("%q should be ExamplesNone", m)
+		}
 	}
 	if PolicyFor("something-new") != ExamplesUnknown {
 		t.Fatal("an unclassified member should be ExamplesUnknown")
@@ -33,7 +35,7 @@ func TestRequiredMembers(t *testing.T) {
 // one has classified in the policy - a new member must be an explicit decision,
 // never a silent skip.
 func TestCheckMembersFailsOnUnknown(t *testing.T) {
-	if err := CheckMembers([]string{"aws", "azure", "gcp", "k8s", "auth-basic"}); err != nil {
+	if err := CheckMembers([]string{"aws", "azure", "gcp", "k8s", "auth-basic", "oidc", "formae"}); err != nil {
 		t.Fatalf("all-classified members should pass: %v", err)
 	}
 	err := CheckMembers([]string{"aws", "brand-new"})
