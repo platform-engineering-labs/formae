@@ -5137,7 +5137,7 @@ func (d DatastoreSQLite) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Reso
 	defer span.End()
 
 	query := `
-	SELECT data, ksuid, operation
+	SELECT data, ksuid, operation, version
 	FROM resources
 	WHERE ksuid = ?
 	ORDER BY version DESC
@@ -5145,8 +5145,8 @@ func (d DatastoreSQLite) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Reso
 	`
 	row := d.conn.QueryRow(query, ksuid)
 
-	var jsonData, ksuidResult, operation string
-	if err := row.Scan(&jsonData, &ksuidResult, &operation); err != nil {
+	var jsonData, ksuidResult, operation, version string
+	if err := row.Scan(&jsonData, &ksuidResult, &operation, &version); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil // no row for this ksuid
 		}
@@ -5163,6 +5163,7 @@ func (d DatastoreSQLite) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Reso
 		return nil, err
 	}
 	loadedResource.Ksuid = ksuidResult
+	loadedResource.Version = version
 	return &loadedResource, nil
 }
 

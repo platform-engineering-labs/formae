@@ -49,6 +49,7 @@ func (m *Metastructure) prepareIncompleteChangeset(stored *forma_command.FormaCo
 		return nil, err
 	}
 	var pending []resource_update.ResourceUpdate
+	var persisted []persistedCreate
 	for _, u := range command.ResourceUpdates {
 		switch u.State {
 		case resource_update.ResourceUpdateStateSuccess, resource_update.ResourceUpdateStateFailed, resource_update.ResourceUpdateStateRejected, resource_update.ResourceUpdateStateCanceled:
@@ -59,6 +60,14 @@ func (m *Metastructure) prepareIncompleteChangeset(stored *forma_command.FormaCo
 			u.State = resource_update.ResourceUpdateStateNotStarted
 		}
 		if u.State == resource_update.ResourceUpdateStateNotStarted {
+			row, err := m.persistedCreateRow(command, &u)
+			if err != nil {
+				return nil, err
+			}
+			if row != nil {
+				persisted = append(persisted, persistedCreate{update: u, row: row})
+				continue
+			}
 			pending = append(pending, u)
 		}
 	}
@@ -70,7 +79,7 @@ func (m *Metastructure) prepareIncompleteChangeset(stored *forma_command.FormaCo
 		}
 	}
 	if len(pending) == 0 && len(targets) == 0 {
-		return nil, nil
+		return nil, m.completePersistedCreates(command.ID, persisted)
 	}
 	synth, err := target_update.SynthesizeResolveTargetUpdates(resource_update.ReferencedTargetLabels(pending), resource_update.SourceTargetByKsuid(pending), targets, m.Datastore)
 	if err != nil {
@@ -81,5 +90,13 @@ func (m *Metastructure) prepareIncompleteChangeset(stored *forma_command.FormaCo
 		return nil, err
 	}
 	cs, err := changeset.NewChangeset(pending, append(targets, synth...), draws, command.ID, command.Command, command.Config.Mode)
-	return &cs, err
+	if err != nil {
+		return nil, err
+	}
+	// Recovery records nothing until its plan stands, so a command it cannot
+	// recover is left exactly as the crash left it.
+	if err := m.completePersistedCreates(command.ID, persisted); err != nil {
+		return nil, err
+	}
+	return &cs, nil
 }

@@ -2635,7 +2635,7 @@ func (d *DatastoreAuroraDataAPI) LoadLatestResourceByKsuid(ksuid string) (*pkgmo
 	ctx := context.Background()
 
 	query := `
-	SELECT data, ksuid, operation
+	SELECT data, ksuid, operation, version
 	FROM resources
 	WHERE ksuid = :ksuid
 	ORDER BY version COLLATE "C" DESC
@@ -2655,8 +2655,13 @@ func (d *DatastoreAuroraDataAPI) LoadLatestResourceByKsuid(ksuid string) (*pkgmo
 	}
 
 	record := output.Records[0]
-	if len(record) < 3 {
+	if len(record) < 4 {
 		return nil, fmt.Errorf("unexpected record length: %d", len(record))
+	}
+
+	version, err := getStringField(record[3])
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse version: %w", err)
 	}
 
 	jsonData, err := getStringField(record[0])
@@ -2684,6 +2689,7 @@ func (d *DatastoreAuroraDataAPI) LoadLatestResourceByKsuid(ksuid string) (*pkgmo
 		return nil, err
 	}
 	resource.Ksuid = ksuidResult
+	resource.Version = version
 	return &resource, nil
 }
 

@@ -156,6 +156,11 @@ type ResourceSnapshot struct {
 	// model's CurrentLabel pointing at a label the engine never persisted.
 	CurrentLabel  string
 	PreviousLabel string
+	// DeclaredLabel is the slot's label at submission, which the engine uses
+	// for the command's resource updates. Unlike CurrentLabel it is never
+	// rebased, so a command's outcome stays resolvable after an older rename
+	// fails.
+	DeclaredLabel string
 }
 
 // PendingRename records that a command carried a rename overlay: the forma

@@ -115,6 +115,7 @@ func RunAll(t *testing.T, newDS func(t *testing.T) TestDatastore) {
 	t.Helper()
 
 	RunFormaApplyTest(t, newDS)
+	RunStoreResourceSchemaRetention(t, newDS)
 	RunLoadIncompleteFormaCommandsTest(t, newDS)
 	RunOrphanedCommandsTest(t, newDS)
 	RunGetFormaApplyByFormaHash(t, newDS)

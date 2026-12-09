@@ -556,15 +556,15 @@ func (d *DatastoreMSSQL) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Reso
 	defer span.End()
 
 	query := fmt.Sprintf(`
-	SELECT TOP (1) data, ksuid, operation
+	SELECT TOP (1) data, ksuid, operation, version
 	FROM resources
 	WHERE ksuid = @p1
 	ORDER BY version %s DESC
 	`, binColl)
 	row := d.conn.QueryRowContext(ctx, query, ksuid)
 
-	var jsonData, ksuidResult, operation string
-	if err := row.Scan(&jsonData, &ksuidResult, &operation); err != nil {
+	var jsonData, ksuidResult, operation, version string
+	if err := row.Scan(&jsonData, &ksuidResult, &operation, &version); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil // no row for this ksuid
 		}
@@ -581,6 +581,7 @@ func (d *DatastoreMSSQL) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Reso
 		return nil, err
 	}
 	resource.Ksuid = ksuidResult
+	resource.Version = version
 	return &resource, nil
 }
 

@@ -104,3 +104,6 @@ docs/mockups/
 # External plugin cache (cloned plugin repos during build)
 .plugins/
 /bundle-examples
+
+# Failing-input files the rapid property-test library writes on a failed run
+**/testdata/rapid/

@@ -1812,7 +1812,7 @@ func (d DatastorePostgres) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Re
 	defer span.End()
 
 	query := `
-	SELECT data, ksuid, operation
+	SELECT data, ksuid, operation, version
 	FROM resources
 	WHERE ksuid = $1
 	ORDER BY version COLLATE "C" DESC
@@ -1820,8 +1820,8 @@ func (d DatastorePostgres) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Re
 	`
 	row := d.pool.QueryRow(ctx, query, ksuid)
 
-	var jsonData, ksuidResult, operation string
-	if err := row.Scan(&jsonData, &ksuidResult, &operation); err != nil {
+	var jsonData, ksuidResult, operation, version string
+	if err := row.Scan(&jsonData, &ksuidResult, &operation, &version); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil // no row for this ksuid
 		}
@@ -1838,6 +1838,7 @@ func (d DatastorePostgres) LoadLatestResourceByKsuid(ksuid string) (*pkgmodel.Re
 		return nil, err
 	}
 	resource.Ksuid = ksuidResult
+	resource.Version = version
 	return &resource, nil
 }
 

@@ -112,7 +112,7 @@ test-build:
 		go test -c -tags="property e2e" "$$pkg" || exit 1; \
 		done
 
-test-all: test-build test-pkl test-scripts
+test-all: test-build test-pkl test-scripts test-known-gaps
 	go test -C ./pkg/auth -tags="unit integration" -count=1 -failfast ./...
 	go test -C ./pkg/credential -tags="unit integration" -count=1 -failfast ./...
 	go test -C ./pkg/model -tags="unit integration" -count=1 -failfast ./...
@@ -125,6 +125,13 @@ test-scripts:
 	@for t in scripts/tests/*_test.sh; do \
 		"$$t" || exit 1; \
 		done
+
+## test-known-gaps: Run the unknown-field tests listed as known gaps and fail
+## unless exactly those fail (see unknown_fields_known_gaps_test.go)
+KNOWN_GAPS_PKG := ./internal/workflow_tests/local/apply_forma/
+test-known-gaps:
+	FORMAE_VERIFY_KNOWN_GAPS=1 go test -tags=unit -count=1 -json -run '^TestUnknownFields_' $(KNOWN_GAPS_PKG) \
+		| python3 scripts/check_known_gaps.py $(KNOWN_GAPS_PKG)testdata/unknown_fields_known_gaps.txt
 
 test-unit:
 	go test -C ./pkg/auth -tags=unit -failfast ./...
@@ -389,4 +396,4 @@ add-license:
 
 all: clean build gen-pkl api-docs
 
-.PHONY: stage-oidc-fixtures api-docs clean build build-debug pkg-bin bundle-examples verify-examples-opkg publish-bin version-semver gen-pkl pkg-pkl publish-pkl run tidy-all test-build test-all test-scripts test-unit test-unit-postgres test-unit-auroradataapi test-unit-summary test-integration test-e2e test-property test-property-standard test-property-chaos test-descriptors-pkl verify-schema-fakeaws version full-e2e lint lint-reuse add-license postgres-up postgres-down mssql-up mssql-down local-data-api-up local-data-api-down all
+.PHONY: stage-oidc-fixtures api-docs clean build build-debug pkg-bin bundle-examples verify-examples-opkg publish-bin version-semver gen-pkl pkg-pkl publish-pkl run tidy-all test-build test-all test-scripts test-known-gaps test-unit test-unit-postgres test-unit-auroradataapi test-unit-summary test-integration test-e2e test-property test-property-standard test-property-chaos test-descriptors-pkl verify-schema-fakeaws version full-e2e lint lint-reuse add-license postgres-up postgres-down mssql-up mssql-down local-data-api-up local-data-api-down all
