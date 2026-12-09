@@ -124,6 +124,12 @@ func (s *FakeAWS) SupportedResources() []plugin.ResourceDescriptor {
 			Type:         "FakeAWS::Custom::Resource",
 			Discoverable: false,
 		},
+		// Evolving::Resource models a provider API and plugin schema that
+		// change over time (see evolving.go).
+		{
+			Type:         EvolvingResourceType,
+			Discoverable: evolvingDiscoverable.Load(),
+		},
 	}
 }
 
@@ -136,6 +142,8 @@ func (s *FakeAWS) RateLimit() model.RateLimitConfig {
 
 func (s *FakeAWS) SchemaForResourceType(resourceType string) (model.Schema, error) {
 	switch resourceType {
+	case EvolvingResourceType:
+		return currentEvolvingSchema(), nil
 	case "FakeAWS::EC2::VPCCidrBlock":
 		return model.Schema{
 			Identifier: "Id",
@@ -433,6 +441,17 @@ func (s *FakeAWS) DiscoveryFilters() []model.MatchFilter {
 			Conditions: []model.FilterCondition{
 				{
 					PropertyPath:  `$.Tags[?(@.Key=="SkipDiscovery")].Value`,
+					PropertyValue: "true",
+				},
+			},
+		},
+		{
+			// Filter 4: Exclude an evolving resource by a nested field its
+			// schema does not know (see evolving.go).
+			ResourceTypes: []string{EvolvingResourceType},
+			Conditions: []model.FilterCondition{
+				{
+					PropertyPath:  "$.Config.Internal",
 					PropertyValue: "true",
 				},
 			},
