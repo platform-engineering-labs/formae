@@ -875,7 +875,8 @@ func applyCommandOutcomeToModel(t *testing.T, cmd *apimodel.Command, model *Stat
 	t.Helper()
 
 	allSuccess := true
-	for _, ru := range orderedResourceUpdates(model, pool, cmd.ResourceUpdates) {
+	resolve := func(ru apimodel.ResourceUpdate) (int, int) { return resolveResourceUpdateSlot(model, pool, ru) }
+	for _, ru := range orderedResourceUpdates(cmd.ResourceUpdates, pool, resolve) {
 		// Find the stack index by matching StackName to stack labels.
 		stackIdx := -1
 		for i, s := range model.Stacks {
@@ -989,11 +990,69 @@ func (h *TestHarness) currentOperationLogSize(t *testing.T) int {
 	return len(entries)
 }
 
-func orderedResourceUpdates(model *StateModel, pool *ResourcePool, updates []apimodel.ResourceUpdate) []apimodel.ResourceUpdate {
+// resolveCommandResourceUpdateSlot resolves a resource update of one tracked
+// command. The engine reports each update under the label the command
+// declared, but a rename accepted after the command can change the slot's
+// current label before this outcome is folded. When the current label does
+// not match, fall back to the label the command declared for the slot: the
+// rename's new label for the slot it renamed, otherwise the label recorded in
+// the command's pre-submission snapshot.
+func resolveCommandResourceUpdateSlot(model *StateModel, pool *ResourcePool, ru apimodel.ResourceUpdate, snapshots []ResourceSnapshot, rename *PendingRename) (int, int) {
+	stackIdx, slotIdx := resolveResourceUpdateSlot(model, pool, ru)
+	if stackIdx == -1 || slotIdx != -1 {
+		return stackIdx, slotIdx
+	}
+	if rename != nil && rename.StackIndex == stackIdx && rename.NewLabel == ru.ResourceLabel {
+		return stackIdx, rename.SlotIndex
+	}
+	for _, snap := range snapshots {
+		if snap.StackIndex != stackIdx {
+			continue
+		}
+		label := snap.DeclaredLabel
+		if label == "" {
+			label = snap.CurrentLabel
+		}
+		if label == "" {
+			label = model.DefaultLabelForResource(snap.StackIndex, snap.SlotIndex)
+		}
+		if label == ru.ResourceLabel {
+			return stackIdx, snap.SlotIndex
+		}
+	}
+	// An update for a slot outside the snapshots (an implicit reconcile
+	// delete) carries the slot's label at submission. When a later rename
+	// moved the slot off that label, match a label it carried before: the old
+	// label of a still-tracked rename (one per hop), its previous label, or
+	// its default label.
+	for _, ac := range model.AcceptedCommands {
+		if ac.Rename != nil && ac.Rename.StackIndex == stackIdx && ac.Rename.OldLabel == ru.ResourceLabel {
+			return stackIdx, ac.Rename.SlotIndex
+		}
+	}
+	for idx, res := range model.Stack(stackIdx).Resources {
+		if res != nil && res.CurrentLabel != "" &&
+			(res.PreviousLabel == ru.ResourceLabel || model.DefaultLabelForResource(stackIdx, idx) == ru.ResourceLabel) {
+			return stackIdx, idx
+		}
+	}
+	return stackIdx, -1
+}
+
+// ownsSlotLabel reports whether the command may roll the slot's labels back
+// to its snapshot: only when its own rename targets the slot and the slot
+// still carries that rename's label. A label set by a later rename is not
+// undone by an older command's failure.
+func ownsSlotLabel(rename *PendingRename, res *ExpectedResource, stackIdx, slotIdx int) bool {
+	return rename != nil && res != nil && rename.StackIndex == stackIdx && rename.SlotIndex == slotIdx &&
+		res.CurrentLabel == rename.NewLabel
+}
+
+func orderedResourceUpdates(updates []apimodel.ResourceUpdate, pool *ResourcePool, resolve func(apimodel.ResourceUpdate) (int, int)) []apimodel.ResourceUpdate {
 	ordered := append([]apimodel.ResourceUpdate(nil), updates...)
 	sort.SliceStable(ordered, func(i, j int) bool {
-		stackI, slotI := resolveResourceUpdateSlot(model, pool, ordered[i])
-		stackJ, slotJ := resolveResourceUpdateSlot(model, pool, ordered[j])
+		stackI, slotI := resolve(ordered[i])
+		stackJ, slotJ := resolve(ordered[j])
 		if stackI != stackJ {
 			return stackI < stackJ
 		}
@@ -1100,7 +1159,11 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 	// Log all resource updates for debugging.
 	t.Logf("correctModelFromCommandOutcome: cmd=%s state=%s has %d snapshots, %d resource updates",
 		cmd.CommandID, cmd.State, len(snapshots), len(cmd.ResourceUpdates))
-	for _, ru := range orderedResourceUpdates(model, pool, cmd.ResourceUpdates) {
+	resolve := func(ru apimodel.ResourceUpdate) (int, int) {
+		return resolveCommandResourceUpdateSlot(model, pool, ru, snapshots, rename)
+	}
+	ordered := orderedResourceUpdates(cmd.ResourceUpdates, pool, resolve)
+	for _, ru := range ordered {
 		t.Logf("  ru: label=%s stack=%s op=%s state=%s cascade=%v",
 			ru.ResourceLabel, ru.StackName, ru.Operation, ru.State, ru.IsCascade)
 	}
@@ -1112,8 +1175,8 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 	}
 
 	// Process each resource update in the command response.
-	for _, ru := range orderedResourceUpdates(model, pool, cmd.ResourceUpdates) {
-		stackIdx, slotIdx := resolveResourceUpdateSlot(model, pool, ru)
+	for _, ru := range ordered {
+		stackIdx, slotIdx := resolve(ru)
 		if stackIdx == -1 || slotIdx == -1 {
 			continue
 		}
@@ -1230,15 +1293,24 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 					res.State = StateNotExist
 					res.Properties = ""
 				}
+				// The failed create never persisted this command's rename.
+				if snap, ok := snapBySlot[key]; ok && ownsSlotLabel(rename, res, stackIdx, slotIdx) {
+					res.CurrentLabel = snap.CurrentLabel
+					res.PreviousLabel = snap.PreviousLabel
+				}
 			} else if snap, ok := snapBySlot[key]; ok {
 				res := model.Resource(stackIdx, slotIdx)
-				if res != nil && (res.State != snap.State || res.Properties != snap.Properties || res.CurrentLabel != snap.CurrentLabel || res.PreviousLabel != snap.PreviousLabel) {
+				ownRename := ownsSlotLabel(rename, res, stackIdx, slotIdx)
+				if res != nil && (res.State != snap.State || res.Properties != snap.Properties ||
+					(ownRename && (res.CurrentLabel != snap.CurrentLabel || res.PreviousLabel != snap.PreviousLabel))) {
 					t.Logf("correctModelFromCommandOutcome: reverting stack=%s slot=%d from %v to %v (ru.State=%s, op=%s)",
 						model.Stack(stackIdx).Label, slotIdx, res.State, snap.State, ru.State, ru.Operation)
 					res.State = snap.State
 					res.Properties = snap.Properties
-					res.CurrentLabel = snap.CurrentLabel
-					res.PreviousLabel = snap.PreviousLabel
+					if ownRename {
+						res.CurrentLabel = snap.CurrentLabel
+						res.PreviousLabel = snap.PreviousLabel
+					}
 				}
 			} else {
 				// No snapshot — derive from operation semantics.
@@ -1307,7 +1379,7 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 			// the engine if the slot produced no RU — restore the snapshot's
 			// labels regardless of whether State changed, or the model keeps
 			// a label the engine never persisted.
-			if res.CurrentLabel != snap.CurrentLabel || res.PreviousLabel != snap.PreviousLabel {
+			if ownsSlotLabel(rename, res, key.stackIdx, key.slotIdx) && (res.CurrentLabel != snap.CurrentLabel || res.PreviousLabel != snap.PreviousLabel) {
 				t.Logf("correctModelFromCommandOutcome: reverting unmentioned slot labels stack=%s slot=%d %q → %q (command state=%s)",
 					model.Stack(key.stackIdx).Label, key.slotIdx, res.CurrentLabel, snap.CurrentLabel, cmd.State)
 				res.CurrentLabel = snap.CurrentLabel
@@ -1326,6 +1398,50 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 			// in the reverse-order loop.
 		}
 	}
+
+	// Step 3: a rename that never persisted can survive in the snapshots and
+	// rename records of still-tracked later commands that renamed the slot
+	// again, and in the slot's previous label. Rebase them onto this
+	// command's pre-rename labels, so later rollbacks and label matching use
+	// labels the engine actually has.
+	if cmd.State != "Success" && rename != nil && !renamePersisted(cmd, rename, resolve) {
+		if res := model.Resource(rename.StackIndex, rename.SlotIndex); res != nil && res.PreviousLabel == rename.NewLabel {
+			res.PreviousLabel = rename.OldLabel
+		}
+		for _, ac := range model.AcceptedCommands {
+			if ac.Rename != nil && ac.Rename.StackIndex == rename.StackIndex && ac.Rename.SlotIndex == rename.SlotIndex && ac.Rename.OldLabel == rename.NewLabel {
+				ac.Rename.OldLabel = rename.OldLabel
+			}
+		}
+		for _, snap := range snapshots {
+			if snap.StackIndex != rename.StackIndex || snap.SlotIndex != rename.SlotIndex {
+				continue
+			}
+			for i := range model.AcceptedCommands {
+				later := model.AcceptedCommands[i].Snapshots
+				for j := range later {
+					if later[j].StackIndex == rename.StackIndex && later[j].SlotIndex == rename.SlotIndex && later[j].CurrentLabel == rename.NewLabel {
+						later[j].CurrentLabel = snap.CurrentLabel
+						later[j].PreviousLabel = snap.PreviousLabel
+					}
+				}
+			}
+		}
+	}
+}
+
+// renamePersisted reports whether the engine applied the command's rename: a
+// successful resource update resolved to the renamed slot.
+func renamePersisted(cmd *apimodel.Command, rename *PendingRename, resolve func(apimodel.ResourceUpdate) (int, int)) bool {
+	for _, ru := range cmd.ResourceUpdates {
+		if ru.State != "Success" {
+			continue
+		}
+		if stackIdx, slotIdx := resolve(ru); stackIdx == rename.StackIndex && slotIdx == rename.SlotIndex {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *TestHarness) executeCrashAgent(t *testing.T, model *StateModel) {

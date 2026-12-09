@@ -711,6 +711,7 @@ func (m *StateModel) SnapshotResources(stackIndex int, resourceIDs []int) []Reso
 				Properties:    res.Properties,
 				CurrentLabel:  res.CurrentLabel,
 				PreviousLabel: res.PreviousLabel,
+				DeclaredLabel: m.LabelForResource(stackIndex, id),
 			})
 		}
 	}

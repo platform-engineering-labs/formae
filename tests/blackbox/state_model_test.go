@@ -933,12 +933,275 @@ func TestCorrectModelFromCommandOutcome_UnmentionedSlotRevertsLabels(t *testing.
 	}
 
 	corrected := map[struct{ stackIdx, slotIdx int }]bool{}
-	correctModelFromCommandOutcome(t, cmd, model, nil, snapshots, corrected, true, nil, nil)
+	rename := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-0"}
+	correctModelFromCommandOutcome(t, cmd, model, nil, snapshots, corrected, true, nil, rename)
 
 	require.Empty(t, model.Resource(0, 1).CurrentLabel,
 		"the optimistic rename must be rolled back when the slot is unmentioned in a failed command")
 	require.Empty(t, model.Resource(0, 1).PreviousLabel)
 	require.Equal(t, StateExists, model.Resource(0, 1).State)
+}
+
+// An older failed command's successful create must still reach its slot when
+// a newer command renamed that slot before the older outcome was folded. The
+// engine reports the create under the label the older command declared, so
+// matching only the current label would treat the slot as untouched, revert
+// it to its pre-create snapshot, and drop a resource that exists.
+func TestCorrectModelFromCommandOutcome_CreateBeforeLaterRenameKeepsSlot(t *testing.T) {
+	model := NewStateModel(1, 3)
+
+	// Older reconcile creates slot 1; snapshot taken before submission.
+	olderSnap := model.SnapshotResources(0, []int{1, 2})
+	model.ApplyCreated(0, []int{1, 2}, "")
+
+	// Newer patch renames slot 1 before the older command finishes.
+	newerSnap := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-0")
+	rename := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-0"}
+	model.TrackAcceptedCommand("cmd-newer-patch", newerSnap, nil, 0, false)
+	model.AcceptedCommands[0].Rename = rename
+
+	older := &apimodel.Command{
+		CommandID: "cmd-older-reconcile",
+		State:     "Failed",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "res-stack-0-b", Operation: "create", State: "Success", NativeID: "test-1"},
+			{StackName: "stack-0", ResourceLabel: "res-stack-0-c", Operation: "create", State: "Failed"},
+		},
+	}
+	correctModelFromCommandOutcome(t, older, model, nil, olderSnap, map[struct{ stackIdx, slotIdx int }]bool{}, true, nil, nil)
+
+	require.Equal(t, StateExists, model.Resource(0, 1).State, "the create succeeded, so the slot exists")
+	require.Equal(t, "renamed-0", model.Resource(0, 1).CurrentLabel, "the newer rename is kept")
+	require.Equal(t, StateNotExist, model.Resource(0, 2).State)
+
+	newer := &apimodel.Command{
+		CommandID: "cmd-newer-patch",
+		State:     "Failed",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "renamed-0", Operation: "update", State: "Success", NativeID: "test-1"},
+		},
+	}
+	correctModelFromCommandOutcome(t, newer, model, nil, newerSnap, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, rename)
+
+	require.Equal(t, StateExists, model.Resource(0, 1).State)
+	require.Equal(t, "renamed-0", model.LabelForResource(0, 1))
+	require.Empty(t, model.PendingViolations)
+}
+
+// An older command's failure reverts the slot to its snapshot but must keep a
+// rename a newer command recorded: only the command that carried a rename may
+// roll the labels back.
+func TestCorrectModelFromCommandOutcome_OlderFailureKeepsLaterRename(t *testing.T) {
+	model := NewStateModel(1, 3)
+	model.ApplyCreated(0, []int{1}, `{"Value":"v1"}`)
+
+	// Older patch updates slot 1; newer patch renames it.
+	olderSnap := model.SnapshotResources(0, []int{1})
+	model.Resource(0, 1).Properties = `{"Value":"v2"}`
+	newerSnap := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-0")
+	rename := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-0"}
+
+	older := &apimodel.Command{
+		CommandID: "cmd-older-update",
+		State:     "Failed",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "res-stack-0-b", Operation: "update", State: "Failed"},
+		},
+	}
+	correctModelFromCommandOutcome(t, older, model, nil, olderSnap, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, nil)
+
+	require.Equal(t, `{"Value":"v1"}`, model.Resource(0, 1).Properties, "the failed update reverts its properties")
+	require.Equal(t, "renamed-0", model.LabelForResource(0, 1), "the newer rename survives the older failure")
+
+	newer := &apimodel.Command{
+		CommandID: "cmd-newer-rename",
+		State:     "Success",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "renamed-0", Operation: "update", State: "Success"},
+		},
+	}
+	correctModelFromCommandOutcome(t, newer, model, nil, newerSnap, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, rename)
+
+	require.Equal(t, StateExists, model.Resource(0, 1).State)
+	require.Equal(t, "renamed-0", model.LabelForResource(0, 1))
+	require.Empty(t, model.PendingViolations)
+
+	// The same holds when the older command carried a rename of its own that
+	// a newer command renamed again: the older failure leaves the newer label.
+	m2 := NewStateModel(1, 3)
+	m2.ApplyCreated(0, []int{1}, "")
+	snapA := m2.SnapshotResources(0, []int{1})
+	m2.RecordRename(0, 1, "renamed-1")
+	renameA := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-1"}
+	m2.RecordRename(0, 1, "renamed-2")
+
+	failedA := &apimodel.Command{CommandID: "cmd-a", State: "Failed"}
+	correctModelFromCommandOutcome(t, failedA, m2, nil, snapA, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, renameA)
+	require.Equal(t, "renamed-2", m2.LabelForResource(0, 1), "the newer rename survives the older rename's failure")
+}
+
+// When an older rename fails before a newer rename of the same slot finishes,
+// the older label never existed in the engine. If the newer rename then fails
+// too, its rollback must land on the label the engine still has, not on the
+// older command's never-persisted label.
+func TestCorrectModelFromCommandOutcome_StackedFailedRenamesRestoreEngineLabel(t *testing.T) {
+	model := NewStateModel(1, 3)
+	model.ApplyCreated(0, []int{1}, "")
+
+	snapA := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-1")
+	renameA := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-1"}
+
+	snapB := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-2")
+	renameB := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "renamed-1", NewLabel: "renamed-2"}
+	// B is still tracked when A's outcome is folded.
+	model.TrackAcceptedCommand("cmd-b", snapB, nil, 0, false)
+
+	failedA := &apimodel.Command{CommandID: "cmd-a", State: "Failed"}
+	correctModelFromCommandOutcome(t, failedA, model, nil, snapA, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, renameA)
+	require.Equal(t, "renamed-2", model.LabelForResource(0, 1))
+
+	failedB := &apimodel.Command{CommandID: "cmd-b", State: "Failed"}
+	correctModelFromCommandOutcome(t, failedB, model, nil, model.AcceptedCommands[0].Snapshots, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, renameB)
+	require.Equal(t, "res-stack-0-b", model.LabelForResource(0, 1), "both renames failed, so the slot keeps its original label")
+	require.Empty(t, model.Resource(0, 1).PreviousLabel)
+}
+
+// Rebasing a later command's snapshot after an older rename fails must not
+// lose the label that later command declared: its resource updates carry
+// that label and must still resolve to the slot.
+func TestCorrectModelFromCommandOutcome_RebasedSnapshotStillResolvesDeclaredLabel(t *testing.T) {
+	model := NewStateModel(1, 3)
+	model.ApplyCreated(0, []int{1}, `{"Value":"v1"}`)
+
+	snapA := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-1")
+	renameA := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-1"}
+
+	snapB := model.SnapshotResources(0, []int{1}) // B declares the slot as renamed-1, no rename of its own
+	model.TrackAcceptedCommand("cmd-b", snapB, nil, 0, false)
+
+	correctModelFromCommandOutcome(t, &apimodel.Command{CommandID: "cmd-a", State: "Failed"}, model, nil, snapA,
+		map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, renameA)
+	require.Empty(t, model.AcceptedCommands[0].Snapshots[0].CurrentLabel, "B's rollback baseline is rebased")
+
+	b := &apimodel.Command{
+		CommandID: "cmd-b",
+		State:     "Success",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "renamed-1", Operation: "update", State: "Success", Properties: json.RawMessage(`{"Value":"v2"}`)},
+		},
+	}
+	correctModelFromCommandOutcome(t, b, model, nil, model.AcceptedCommands[0].Snapshots, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, nil)
+	require.Contains(t, model.Resource(0, 1).Properties, "v2", "B's update resolves to the slot through its declared label")
+}
+
+// An older reconcile's implicit delete of a slot outside its snapshots
+// carries the slot's default label. After a newer rename moved the slot off
+// that label, the delete must still reach the slot.
+func TestCorrectModelFromCommandOutcome_ImplicitDeleteAfterLaterRename(t *testing.T) {
+	model := NewStateModel(1, 3)
+	model.ApplyCreated(0, []int{1}, "")
+	model.RecordRename(0, 1, "renamed-0") // newer rename, still pending
+	model.TrackAcceptedCommand("cmd-newer-rename", nil, nil, 0, false)
+	model.AcceptedCommands[0].Rename = &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-0"}
+
+	older := &apimodel.Command{
+		CommandID: "cmd-older-reconcile",
+		State:     "Success",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "res-stack-0-b", Operation: "delete", State: "Success", NativeID: "test-1"},
+		},
+	}
+	correctModelFromCommandOutcome(t, older, model, nil, nil, map[struct{ stackIdx, slotIdx int }]bool{}, true, nil, nil)
+
+	require.Equal(t, StateNotExist, model.Resource(0, 1).State, "the implicit delete reaches the renamed slot")
+
+	// The same when the slot already carried a non-default label before the
+	// older reconcile and the newer rename moved it again.
+	m2 := NewStateModel(1, 3)
+	m2.ApplyCreated(0, []int{1}, "")
+	m2.RecordRename(0, 1, "renamed-0") // persisted earlier
+	m2.RecordRename(0, 1, "renamed-1") // newer rename, still pending
+	m2.TrackAcceptedCommand("cmd-newer-rename", nil, nil, 0, false)
+	m2.AcceptedCommands[0].Rename = &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "renamed-0", NewLabel: "renamed-1"}
+
+	older.ResourceUpdates[0].ResourceLabel = "renamed-0"
+	correctModelFromCommandOutcome(t, older, m2, nil, nil, map[struct{ stackIdx, slotIdx int }]bool{}, true, nil, nil)
+	require.Equal(t, StateNotExist, m2.Resource(0, 1).State, "the implicit delete reaches the slot by its previous label")
+}
+
+// Two stacked renames moved the slot two hops away from the label an older
+// reconcile's implicit delete carries. The delete must still reach the slot,
+// both while both renames are tracked and after the first rename failed and
+// was folded.
+func TestCorrectModelFromCommandOutcome_ImplicitDeleteAfterStackedRenames(t *testing.T) {
+	setup := func() (*StateModel, []ResourceSnapshot, *PendingRename) {
+		model := NewStateModel(1, 3)
+		model.ApplyCreated(0, []int{1}, "")
+		model.RecordRename(0, 1, "renamed-0") // persisted earlier
+		snapA := model.SnapshotResources(0, []int{1})
+		model.RecordRename(0, 1, "renamed-1")
+		renameA := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "renamed-0", NewLabel: "renamed-1"}
+		model.TrackAcceptedCommand("cmd-a", snapA, nil, 0, false)
+		model.AcceptedCommands[0].Rename = renameA
+		snapB := model.SnapshotResources(0, []int{1})
+		model.RecordRename(0, 1, "renamed-2")
+		model.TrackAcceptedCommand("cmd-b", snapB, nil, 0, false)
+		model.AcceptedCommands[1].Rename = &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "renamed-1", NewLabel: "renamed-2"}
+		return model, snapA, renameA
+	}
+	olderDelete := func() *apimodel.Command {
+		return &apimodel.Command{
+			CommandID: "cmd-older-reconcile",
+			State:     "Success",
+			ResourceUpdates: []apimodel.ResourceUpdate{
+				{StackName: "stack-0", ResourceLabel: "renamed-0", Operation: "delete", State: "Success", NativeID: "test-1"},
+			},
+		}
+	}
+
+	t.Run("both renames tracked", func(t *testing.T) {
+		model, _, _ := setup()
+		correctModelFromCommandOutcome(t, olderDelete(), model, nil, nil, map[struct{ stackIdx, slotIdx int }]bool{}, true, nil, nil)
+		require.Equal(t, StateNotExist, model.Resource(0, 1).State)
+	})
+
+	t.Run("first rename failed and folded", func(t *testing.T) {
+		model, snapA, renameA := setup()
+		correctModelFromCommandOutcome(t, &apimodel.Command{CommandID: "cmd-a", State: "Failed"}, model, nil, snapA,
+			map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, renameA)
+		model.AcceptedCommands = model.AcceptedCommands[1:] // A folded early
+		require.Equal(t, "renamed-0", model.Resource(0, 1).PreviousLabel, "the failed hop is rebased out of the previous label")
+
+		correctModelFromCommandOutcome(t, olderDelete(), model, nil, nil, map[struct{ stackIdx, slotIdx int }]bool{}, true, nil, nil)
+		require.Equal(t, StateNotExist, model.Resource(0, 1).State)
+	})
+}
+
+// A command whose renamed slot fails to create never persisted the rename,
+// so the failure must roll the label back along with the state.
+func TestCorrectModelFromCommandOutcome_FailedCreateRollsBackOwnRename(t *testing.T) {
+	model := NewStateModel(1, 3)
+	snap := model.SnapshotResources(0, []int{1})
+	model.RecordRename(0, 1, "renamed-0")
+	model.ApplyCreated(0, []int{1}, "")
+	rename := &PendingRename{StackIndex: 0, SlotIndex: 1, OldLabel: "res-stack-0-b", NewLabel: "renamed-0"}
+
+	cmd := &apimodel.Command{
+		CommandID: "cmd-failed-renamed-create",
+		State:     "Failed",
+		ResourceUpdates: []apimodel.ResourceUpdate{
+			{StackName: "stack-0", ResourceLabel: "renamed-0", Operation: "create", State: "Failed"},
+		},
+	}
+	correctModelFromCommandOutcome(t, cmd, model, nil, snap, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, rename)
+
+	require.Equal(t, StateNotExist, model.Resource(0, 1).State)
+	require.Equal(t, "res-stack-0-b", model.LabelForResource(0, 1))
 }
 
 // A successful command that carried a rename must contain a success update
