@@ -98,14 +98,17 @@ func RunLoadLatestResourceByKsuid_LiveReturnsLatest(t *testing.T, newDS func(t *
 		// v2: update (change a property so a new version is stored)
 		updated := *res
 		updated.Properties = json.RawMessage(`{"key":"updated"}`)
-		_, err = ds.StoreResource(&updated, "cmd-update")
+		stored, err := ds.StoreResource(&updated, "cmd-update")
 		require.NoError(t, err)
 
-		// LoadLatestResourceByKsuid must return v2 (the update).
+		// LoadLatestResourceByKsuid must return v2 (the update), with the
+		// row version it was loaded from.
 		got, err := ds.LoadLatestResourceByKsuid(ksuid)
 		require.NoError(t, err)
 		require.NotNil(t, got, "updated resource must be visible")
 		assert.Equal(t, ksuid, got.Ksuid)
+		require.NotEmpty(t, got.Version, "the loader sets the row version")
+		assert.Equal(t, stored, ksuid+"_"+got.Version, "the version is the latest row's")
 	})
 }
 
