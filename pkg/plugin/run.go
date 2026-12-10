@@ -254,6 +254,13 @@ func readOTelConfigFromEnv() model.OTelConfig {
 		insecure = true
 	}
 
+	// The agent's setting, so a plugin exports with the same temporality as
+	// the agent that started it. Absent means the config default, delta.
+	temporality := os.Getenv("FORMAE_OTEL_TEMPORALITY")
+	if temporality == "" {
+		temporality = "delta"
+	}
+
 	return model.OTelConfig{
 		Enabled:     true,
 		ServiceName: "formae-plugin",
@@ -261,9 +268,25 @@ func readOTelConfigFromEnv() model.OTelConfig {
 			Endpoint:    endpoint,
 			Protocol:    protocol,
 			Insecure:    insecure,
-			Temporality: "delta",
+			Temporality: temporality,
 		},
 	}
+}
+
+// temporalitySelector maps the configured OTLP metric temporality onto an
+// SDK selector. "cumulative" reports every instrument cumulatively. Anything
+// else is the delta preference, which is the config default: counters and
+// histograms report the change since the last export, and up-down counters
+// stay cumulative.
+//
+// The selector is always set explicitly. Left unset, the exporter falls back
+// to the SDK default, which is cumulative, and a backend that accepts only
+// delta then drops every counter and histogram without reporting it.
+func temporalitySelector(temporality string) metric.TemporalitySelector {
+	if temporality == "cumulative" {
+		return metric.CumulativeTemporalitySelector
+	}
+	return metric.DeltaTemporalitySelector
 }
 
 // setupPluginOTel initializes OpenTelemetry metrics for the plugin process.
@@ -307,6 +330,7 @@ func setupPluginOTel(name string, config model.OTelConfig) func() {
 		if insecure {
 			opts = append(opts, otlpmetricgrpc.WithInsecure())
 		}
+		opts = append(opts, otlpmetricgrpc.WithTemporalitySelector(temporalitySelector(config.OTLP.Temporality)))
 		exporter, err = otlpmetricgrpc.New(context.Background(), opts...)
 	case "http":
 		opts := []otlpmetrichttp.Option{
@@ -315,6 +339,7 @@ func setupPluginOTel(name string, config model.OTelConfig) func() {
 		if insecure {
 			opts = append(opts, otlpmetrichttp.WithInsecure())
 		}
+		opts = append(opts, otlpmetrichttp.WithTemporalitySelector(temporalitySelector(config.OTLP.Temporality)))
 		exporter, err = otlpmetrichttp.New(context.Background(), opts...)
 	default:
 		_, _ = fmt.Fprintf(os.Stdout, "Warning: unknown OTLP protocol: %s, skipping OTel setup\n", protocol)
