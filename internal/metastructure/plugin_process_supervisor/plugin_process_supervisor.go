@@ -447,6 +447,9 @@ func (p *PluginProcessSupervisor) spawnResourcePlugin(namespace string, pluginIn
 			} else {
 				env[gen.Env("FORMAE_OTEL_INSECURE")] = "false"
 			}
+			// Plugins export their own metric stream to the same backend, so
+			// they have to agree with the agent on temporality.
+			env[gen.Env("FORMAE_OTEL_TEMPORALITY")] = otelConfig.OTLP.Temporality
 			p.Log().Debug("OTel config passed to plugin namespace=%s endpoint=%s", namespace, otelConfig.OTLP.Endpoint)
 		}
 	}

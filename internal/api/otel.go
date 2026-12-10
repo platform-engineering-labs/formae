@@ -150,6 +150,22 @@ func setupTracerProvider(otelConfig *pkgmodel.OTelConfig) *sdktrace.TracerProvid
 	return tracerProvider
 }
 
+// temporalitySelector maps the configured OTLP metric temporality onto an
+// SDK selector. "cumulative" reports every instrument cumulatively. Anything
+// else is the delta preference, which is the config default: counters and
+// histograms report the change since the last export, and up-down counters
+// stay cumulative.
+//
+// The selector is always set explicitly. Left unset, the exporter falls back
+// to the SDK default, which is cumulative, and a backend that accepts only
+// delta then drops every counter and histogram without reporting it.
+func temporalitySelector(temporality string) metric.TemporalitySelector {
+	if temporality == "cumulative" {
+		return metric.CumulativeTemporalitySelector
+	}
+	return metric.DeltaTemporalitySelector
+}
+
 func setupMeterProvider(otelConfig *pkgmodel.OTelConfig) (*metric.MeterProvider, http.Handler) {
 	otlpConfig := otelConfig.OTLP
 
@@ -162,9 +178,7 @@ func setupMeterProvider(otelConfig *pkgmodel.OTelConfig) (*metric.MeterProvider,
 	// Collect metric readers
 	var readers []metric.Option
 
-	// Create OTLP exporter for pushing metrics (if enabled)
-	// Default is delta temporality (OTel-native).
-	// For Prometheus/Mimir backends without deltatocumulative processor, set temporality to "cumulative"
+	// Create OTLP exporter for pushing metrics (if enabled).
 	if otlpConfig.Enabled {
 		var otlpExporter metric.Exporter
 		switch otlpConfig.Protocol {
@@ -175,9 +189,7 @@ func setupMeterProvider(otelConfig *pkgmodel.OTelConfig) (*metric.MeterProvider,
 			if otlpConfig.Insecure {
 				opts = append(opts, otlpmetricgrpc.WithInsecure())
 			}
-			if otlpConfig.Temporality == "cumulative" {
-				opts = append(opts, otlpmetricgrpc.WithTemporalitySelector(metric.CumulativeTemporalitySelector))
-			}
+			opts = append(opts, otlpmetricgrpc.WithTemporalitySelector(temporalitySelector(otlpConfig.Temporality)))
 			otlpExporter, err = otlpmetricgrpc.New(context.Background(), opts...)
 		case "http":
 			opts := []otlpmetrichttp.Option{
@@ -186,9 +198,7 @@ func setupMeterProvider(otelConfig *pkgmodel.OTelConfig) (*metric.MeterProvider,
 			if otlpConfig.Insecure {
 				opts = append(opts, otlpmetrichttp.WithInsecure())
 			}
-			if otlpConfig.Temporality == "cumulative" {
-				opts = append(opts, otlpmetrichttp.WithTemporalitySelector(metric.CumulativeTemporalitySelector))
-			}
+			opts = append(opts, otlpmetrichttp.WithTemporalitySelector(temporalitySelector(otlpConfig.Temporality)))
 			otlpExporter, err = otlpmetrichttp.New(context.Background(), opts...)
 		default:
 			slog.Error("unknown OTLP protocol for metrics, continuing with Prometheus if enabled", "protocol", otlpConfig.Protocol)
