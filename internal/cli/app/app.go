@@ -451,6 +451,20 @@ func (a *App) GetCommandsStatus(query string, n int, fromWatch bool) (*apimodel.
 	return a.GetCommandsStatusScoped(query, n, fromWatch, apimodel.CommandScopeAgent)
 }
 
+// FinalCommand loads one command's status after the live status view closed.
+// It is part of the same apply or destroy session as that view, so like the
+// view it does not count as a separate command (fromWatch).
+func (a *App) FinalCommand(commandID string) (*apimodel.Command, error) {
+	res, _, err := a.GetCommandsStatus("id:"+commandID, 1, true)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(res.Commands) == 0 {
+		return nil, fmt.Errorf("command %s not found", commandID)
+	}
+	return &res.Commands[0], nil
+}
+
 // GetCommandsStatusScoped is GetCommandsStatus with an explicit scope for the
 // empty-query case; see apimodel.CommandScope.
 func (a *App) GetCommandsStatusScoped(query string, n int, fromWatch bool, scope apimodel.CommandScope) (*apimodel.ListCommandStatusResponse, []string, error) {

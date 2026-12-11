@@ -1264,6 +1264,25 @@ func correctModelFromCommandOutcome(t *testing.T, cmd *apimodel.Command, model *
 				}
 				if ru.Properties != nil {
 					props := model.NormalizePropertiesForResource(stackIdx, slotIdx, string(ru.Properties))
+					// A patch keeps what it does not declare. While no other
+					// command or sync has moved the slot since submission, the
+					// model still holds this command's prediction, and the
+					// reported properties must keep all of it.
+					if !isReconcile {
+						if predicted, ok := model.PatchPrediction(cmd.CommandID, stackIdx, slotIdx); ok {
+							if res := model.Resource(stackIdx, slotIdx); res != nil && res.Properties == predicted {
+								if lost := patchLostData(predicted, props); lost != "" {
+									model.AddPendingViolation(Violation{
+										Kind: ViolationPatchLostData,
+										Message: fmt.Sprintf(
+											"patch update for stack=%s label=%s reported properties without %s (cmd=%s)\n  predicted %s\n  reported  %s",
+											ru.StackName, ru.ResourceLabel, lost, cmd.CommandID, predicted, props,
+										),
+									})
+								}
+							}
+						}
+					}
 					if res := model.Resource(stackIdx, slotIdx); res != nil {
 						res.Properties = props
 					}
@@ -1634,6 +1653,7 @@ func (h *TestHarness) executeApply(t *testing.T, op *Operation, model *StateMode
 			resolvedProps = model.ResolvePropertiesForResources(op.StackIndex, successIDs, op.Properties, op.ChildProperties)
 		} else {
 			resolvedProps = model.ResolvePatchPropertiesForResources(op.StackIndex, successIDs, op.Properties, op.ChildProperties)
+			model.RecordPatchPredictions(commandID, op.StackIndex, resolvedProps, snapshots)
 		}
 		model.ApplyCreatedResolved(op.StackIndex, resolvedProps)
 	}

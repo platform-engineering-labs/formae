@@ -122,11 +122,11 @@ func TestGeneratePatch_ChangedRequiredOnUpdateFieldItself_PlansUpdate(t *testing
 	assert.Equal(t, "t2", tokenOp.Value, "the op must carry the new value, not the stored one")
 }
 
-// A requiredOnUpdate hint on a field nested inside an array ("Items.Token")
-// is force-resent the same way a top-level field is: stripping happens inside
-// every array element, so the resulting "add" op lands at an array-indexed
-// path ("/Items/0/Token"). That path must still be recognized as force-resent
-// when nothing about it actually changed.
+// A requiredOnUpdate hint on a field nested inside an ordered array
+// ("Items.Token") is force-resent the same way a top-level field is: stripping
+// happens inside every array element. Patch mode replaces an ordered array
+// whole, so the field rides along as a replace of "/Items". That replace must
+// still be recognized as force-resent when nothing about it actually changed.
 func TestGeneratePatch_UnchangedArrayNestedRequiredOnUpdateField_ReportsOnlyForceResent(t *testing.T) {
 	schema := pkgmodel.Schema{
 		Fields: []string{"Name", "Items"},
@@ -148,10 +148,10 @@ func TestGeneratePatch_UnchangedArrayNestedRequiredOnUpdateField_ReportsOnlyForc
 
 	var ops []jsonpatch.JsonPatchOperation
 	require.NoError(t, json.Unmarshal(patchDoc, &ops))
-	require.Len(t, ops, 1, "the force-resent Items.0.Token op is still content this function returns")
-	assert.Equal(t, "/Items/0/Token", ops[0].Path)
-	assert.Equal(t, "add", ops[0].Operation)
-	assert.Equal(t, "same", ops[0].Value)
+	require.Len(t, ops, 1, "the force-resent Items op is still content this function returns")
+	assert.Equal(t, "/Items", ops[0].Path)
+	assert.Equal(t, "replace", ops[0].Operation)
+	assert.Equal(t, []any{map[string]any{"Token": "same"}}, ops[0].Value)
 }
 
 // The changed direction for an array-nested requiredOnUpdate field: a genuine
@@ -178,6 +178,24 @@ func TestGeneratePatch_ChangedArrayNestedRequiredOnUpdateField_PlansUpdate(t *te
 	var ops []jsonpatch.JsonPatchOperation
 	require.NoError(t, json.Unmarshal(patchDoc, &ops))
 	require.Len(t, ops, 1, "expected exactly one op for the genuine array-nested Token change")
-	assert.Equal(t, "/Items/0/Token", ops[0].Path)
-	assert.Equal(t, "new", ops[0].Value)
+	assert.Equal(t, "/Items", ops[0].Path, "patch mode replaces the ordered array whole")
+	assert.Equal(t, []any{map[string]any{"Token": "new"}}, ops[0].Value)
+}
+
+// An ordered array holding a requiredOnUpdate field, unchanged apart from a
+// genuine change to another item, is a real update.
+func TestGeneratePatch_OrderedArrayWithRequiredOnUpdateField_OtherItemChangedPlansUpdate(t *testing.T) {
+	schema := pkgmodel.Schema{
+		Fields: []string{"Name", "Items"},
+		Hints: map[string]pkgmodel.FieldHint{
+			"Items":       {UpdateMethod: pkgmodel.FieldUpdateMethodArray},
+			"Items.Token": {RequiredOnUpdate: true},
+		},
+	}
+	document := []byte(`{"Name": "n1", "Items": [{"Token": "same", "Port": "80"}]}`)
+	desired := []byte(`{"Name": "n1", "Items": [{"Token": "same", "Port": "443"}]}`)
+	_, _, onlyForceResent, err := generatePatch(document, desired, nil, nil,
+		resolver.NewResolvableProperties(), schema, nil, pkgmodel.FormaApplyModePatch)
+	require.NoError(t, err)
+	assert.False(t, onlyForceResent, "a real change inside the replaced array plans an update")
 }

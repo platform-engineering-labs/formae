@@ -183,6 +183,16 @@ func FooterBarNarrow(th *theme.Theme, width int, content string) string {
 // FooterBar renders the bottom bar: key hints on the left, optional extra
 // info plus the standing "?: help" hint on the right, with a top border.
 func FooterBar(th *theme.Theme, width int, hints []KeyHint, right string) string {
+	return footerBar(th, width, hints, right, true)
+}
+
+// FooterBarWithoutHelp renders the footer bar without the standing "?: help"
+// hint, for screens where ? is not a key, such as while typing text.
+func FooterBarWithoutHelp(th *theme.Theme, width int, hints []KeyHint) string {
+	return footerBar(th, width, hints, "", false)
+}
+
+func footerBar(th *theme.Theme, width int, hints []KeyHint, right string, help bool) string {
 	p := th.Palette
 	s := th.Styles
 
@@ -196,7 +206,9 @@ func FooterBar(th *theme.Theme, width int, hints []KeyHint, right string) string
 	if right != "" {
 		rightParts = append(rightParts, right)
 	}
-	rightParts = append(rightParts, s.KeybindingKey.Render("?")+s.KeybindingDesc.Render(": help"))
+	if help {
+		rightParts = append(rightParts, s.KeybindingKey.Render("?")+s.KeybindingDesc.Render(": help"))
+	}
 	rightStr := strings.Join(rightParts, "  ") + "  "
 
 	content := left + PadBetween(width, left, rightStr) + rightStr
