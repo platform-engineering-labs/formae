@@ -142,7 +142,9 @@ func TestDestroy_TTY_Confirmed(t *testing.T) {
 	assert.Equal(t, simview.KindDestroy, capturedSimOptions.Kind)
 	assert.Equal(t, "forma.pkl", capturedSimOptions.Source, "Source should be the forma file when set")
 	assert.False(t, capturedSimOptions.SimulateOnly)
-	assert.NotContains(t, out, "real-cmd-123", "no scrollback/async-notice output once the watched command finished before the TUI closed")
+	assert.NotContains(t, out, "Still running asynchronously", "no async notice once the watched command finished before the TUI closed")
+	assert.Contains(t, out, "Command real-cmd-123 started on the formae agent.", "the start summary stays on the normal screen (#794)")
+	assert.Contains(t, out, "→ success", "the outcome is printed after the watch view closes (#794)")
 }
 
 func TestDestroy_TTY_Confirmed_QuerySource(t *testing.T) {
@@ -514,8 +516,9 @@ func TestDestroy_Interactive_Cascades(t *testing.T) {
 }
 
 // TestDestroy_TTY_Confirmed_Finished_NoAsyncNotice verifies that once the
-// watch TUI closes because the command reached a terminal state, nothing
-// further is printed — no scrollback record and no async-detach notice.
+// watch TUI closes because the command reached a terminal state, no
+// async-detach notice is printed, and the start summary and the outcome are
+// (#794).
 func TestDestroy_TTY_Confirmed_Finished_NoAsyncNotice(t *testing.T) {
 	stubSeams(t)
 
@@ -551,7 +554,8 @@ func TestDestroy_TTY_Confirmed_Finished_NoAsyncNotice(t *testing.T) {
 	})
 
 	assert.NotContains(t, out, "Still running asynchronously", "no async notice when the command finished before the TUI closed")
-	assert.NotContains(t, out, "finished-cmd-1", "no scrollback record naming the command once it finished")
+	assert.Contains(t, out, "Command finished-cmd-1 started on the formae agent.", "the start summary stays on the normal screen (#794)")
+	assert.Contains(t, out, "→ success", "the outcome is printed once it finished (#794)")
 }
 
 // TestDestroy_TTY_Confirmed_EarlyDetach_PrintsAsyncNotice verifies that when

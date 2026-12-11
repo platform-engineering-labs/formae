@@ -905,10 +905,10 @@ func TestUnknownFields_Writes(t *testing.T) {
 	})
 
 	// W12 for list elements: the carried unknown is the fresh read's, not the
-	// value stored at the last sync.
+	// value stored at the last sync. (An ordered list carries nothing: patch
+	// overwrites it whole, see W7.)
 	for _, tc := range []struct{ name, unknown, declared, path, want string }{
 		{"keyed-list element", "Members.0.NewNested", changedMembers, "Members.0.Value", "v2"},
-		{"ordered-list element", "Steps.0.NewNested", changedSteps, "Steps.0.Name", "s2"},
 	} {
 		runEvo(t, "W12 patch of a "+tc.name+" carries the unknown as the cloud has it now", func(t *testing.T) {
 			e := newEvoEnv(t, withSet(tc.unknown, "old"))
@@ -925,26 +925,28 @@ func TestUnknownFields_Writes(t *testing.T) {
 		})
 	}
 
-	// W6/W7: a patch of a list element leaves its unknown sub-field.
-	for _, tc := range []struct{ name, unknown, declared string }{
-		{"W6 patch of a keyed-list element leaves its unknown sub-field", "Members.0.NewNested", changedMembers},
-		{"W7 patch of an ordered-list element leaves its unknown sub-field", "Steps.0.NewNested", changedSteps},
-	} {
-		runEvo(t, tc.name, func(t *testing.T) {
-			e := newEvoEnv(t, withSet(tc.unknown, "keep-me"))
-			e.sync()
-			err, ok := e.applyMode(tc.declared, fakeaws.EvolvingSchemaV1, pkgmodel.FormaApplyModePatch, false)
-			require.NoError(t, err)
-			require.True(t, ok)
-			assert.Equal(t, "keep-me", gjsonGet(e.cloud.get(), tc.unknown),
-				"a patch must not remove or reset a field it does not know")
-			if strings.HasPrefix(tc.unknown, "Members") {
-				assert.Equal(t, "v2", gjsonGet(e.cloud.get(), "Members.0.Value"), "the declared change is written")
-			} else {
-				assert.Equal(t, "s2", gjsonGet(e.cloud.get(), "Steps.0.Name"), "the declared change is written")
-			}
-		})
-	}
+	// W6: a patch of a keyed-list element leaves its unknown sub-field.
+	runEvo(t, "W6 patch of a keyed-list element leaves its unknown sub-field", func(t *testing.T) {
+		e := newEvoEnv(t, withSet("Members.0.NewNested", "keep-me"))
+		e.sync()
+		err, ok := e.applyMode(changedMembers, fakeaws.EvolvingSchemaV1, pkgmodel.FormaApplyModePatch, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, "keep-me", gjsonGet(e.cloud.get(), "Members.0.NewNested"),
+			"a patch must not remove or reset a field it does not know")
+		assert.Equal(t, "v2", gjsonGet(e.cloud.get(), "Members.0.Value"), "the declared change is written")
+	})
+
+	// W7: an ordered list has no identity to merge by, so a patch overwrites
+	// it whole with the declared list, unknown sub-fields included.
+	runEvo(t, "W7 patch of an ordered list overwrites it whole", func(t *testing.T) {
+		e := newEvoEnv(t, withSet("Steps.0.NewNested", "dropped"))
+		e.sync()
+		err, ok := e.applyMode(changedSteps, fakeaws.EvolvingSchemaV1, pkgmodel.FormaApplyModePatch, false)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, []any{map[string]any{"Name": "s2"}}, gjsonGet(e.cloud.get(), "Steps"), "the declared list is the whole list")
+	})
 
 	runEvo(t, "W8 patch after a nested unknown changed", func(t *testing.T) {
 		e := newEvoEnv(t, withSet("Config.NewNested", "unk-1"))

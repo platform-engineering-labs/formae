@@ -330,8 +330,8 @@ func TestApply_NonTTY_WithYes(t *testing.T) {
 }
 
 // TestApply_TTY_Confirmed_Finished_NoAsyncNotice verifies that once the watch
-// TUI closes because the command reached a terminal state, nothing further is
-// printed — no scrollback record and no async-detach notice.
+// TUI closes because the command reached a terminal state, no async-detach
+// notice is printed, and the start summary and the outcome are (#794).
 func TestApply_TTY_Confirmed_Finished_NoAsyncNotice(t *testing.T) {
 	origApplyFn := applyFn
 	origIsTerminal := isTerminal
@@ -376,7 +376,8 @@ func TestApply_TTY_Confirmed_Finished_NoAsyncNotice(t *testing.T) {
 	})
 
 	assert.NotContains(t, out, "Still running asynchronously", "no async notice when the command finished before the TUI closed")
-	assert.NotContains(t, out, "finished-cmd-1", "no scrollback record naming the command once it finished")
+	assert.Contains(t, out, "Command finished-cmd-1 started on the formae agent.", "the start summary stays on the normal screen (#794)")
+	assert.Contains(t, out, "→ success", "the outcome is printed once it finished (#794)")
 }
 
 // TestApply_TTY_Confirmed_EarlyDetach_PrintsAsyncNotice verifies that when the
