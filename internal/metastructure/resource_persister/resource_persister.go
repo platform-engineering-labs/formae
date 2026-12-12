@@ -248,8 +248,13 @@ func (rp *ResourcePersister) storeResourceUpdate(commandID string, resourceOpera
 	// To avoid this, we skip the validation when the operation is a delete.
 	if resourceUpdate.Operation != resource_update.OperationDelete {
 		if err := validateRequiredFields(resourceUpdate.DesiredState); err != nil {
-			slog.Debug("Validation of required fields failed", "error", err)
-			return "", nil
+			slog.Error("Validation of required fields failed",
+				"error", err,
+				"resourceLabel", resourceUpdate.DesiredState.Label,
+				"resourceType", resourceUpdate.DesiredState.Type,
+				"stackLabel", resourceUpdate.DesiredState.Stack)
+			return "", fmt.Errorf("required-field validation failed for resource %s of type %s: %w",
+				resourceUpdate.DesiredState.Label, resourceUpdate.DesiredState.Type, err)
 		}
 	}
 
