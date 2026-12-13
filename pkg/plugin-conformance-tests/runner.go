@@ -717,6 +717,11 @@ type providerDefault struct {
 	// add extra keys. When true, prefix matching is used — any child path
 	// under this field is tolerated.
 	IsCollection bool
+	// SchemaOnly marks a path the schema declares without a provider default.
+	// Such a path is never tolerated as a default; it is recorded so the
+	// comparison can tell a schema field from a property the schema has never
+	// heard of (see isUnknownToSchema).
+	SchemaOnly bool
 }
 
 func extractProviderDefaultPaths(resource map[string]any) map[string]providerDefault {
@@ -736,6 +741,8 @@ func extractProviderDefaultPaths(resource map[string]any) map[string]providerDef
 		}
 		if hpd, ok := hintMap["HasProviderDefault"].(bool); ok && hpd {
 			result[path] = providerDefault{}
+		} else {
+			result[path] = providerDefault{SchemaOnly: true}
 		}
 	}
 
@@ -777,18 +784,29 @@ func extractProviderDefaultPaths(resource map[string]any) map[string]providerDef
 //   - Array index stripping — e.g. "spec.ports[0].protocol" → "spec.ports.protocol"
 func isProviderDefault(fieldPath string, providerDefaults map[string]providerDefault) bool {
 	// Exact match (scalar provider default)
-	if _, ok := providerDefaults[fieldPath]; ok {
+	if pd, ok := providerDefaults[fieldPath]; ok && !pd.SchemaOnly {
 		return true
 	}
 
 	// Prefix match for collection (Mapping) provider defaults
 	for path, pd := range providerDefaults {
-		if pd.IsCollection && strings.HasPrefix(fieldPath, path+".") {
+		if pd.IsCollection && !pd.SchemaOnly && strings.HasPrefix(fieldPath, path+".") {
 			return true
 		}
 	}
 
 	// Strip array index segments: spec.ports[0].protocol → spec.ports.protocol
+	cleaned := stripArrayIndexes(fieldPath)
+	if cleaned != fieldPath {
+		return isProviderDefault(cleaned, providerDefaults)
+	}
+
+	return false
+}
+
+// stripArrayIndexes removes array index segments from a field path:
+// spec.ports[0].protocol → spec.ports.protocol
+func stripArrayIndexes(fieldPath string) string {
 	cleaned := fieldPath
 	for {
 		start := strings.Index(cleaned, "[")
@@ -801,11 +819,49 @@ func isProviderDefault(fieldPath string, providerDefaults map[string]providerDef
 		}
 		cleaned = cleaned[:start] + cleaned[start+end+1:]
 	}
-	if cleaned != fieldPath {
-		return isProviderDefault(cleaned, providerDefaults)
+	return cleaned
+}
+
+// isUnknownToSchema reports whether fieldPath names a property the resource
+// schema does not declare at all — typically one the provider started
+// returning after the schema was written. The plugin cannot have got such a
+// property wrong, so the comparison warns about it instead of failing.
+//
+// The answer is only yes on positive evidence:
+//   - the schema's field paths are available (at least one SchemaOnly entry);
+//     without them nothing can be told apart and every extra property fails
+//   - the path itself is not a schema field
+//   - its nearest ancestor in the schema is a structured field with declared
+//     children. An extra key under a leaf field (a Mapping, or a value the
+//     schema does not describe further) is data in a known field, not an
+//     unknown property, and still fails.
+func isUnknownToSchema(fieldPath string, providerDefaults map[string]providerDefault) bool {
+	hasSchemaFields := false
+	for _, pd := range providerDefaults {
+		if pd.SchemaOnly {
+			hasSchemaFields = true
+			break
+		}
+	}
+	if !hasSchemaFields {
+		return false
 	}
 
-	return false
+	path := stripArrayIndexes(fieldPath)
+	if _, ok := providerDefaults[path]; ok {
+		return false
+	}
+	for {
+		i := strings.LastIndex(path, ".")
+		if i == -1 {
+			// No ancestor is a schema field: an undeclared top-level property.
+			return true
+		}
+		path = path[:i]
+		if pd, ok := providerDefaults[path]; ok {
+			return !pd.IsCollection
+		}
+	}
 }
 
 // compareArrayUnordered compares two arrays ignoring element order.
@@ -1153,7 +1209,8 @@ func compareArrayWithResolvables(r testReporter, key string, expectedArr, actual
 // compareMap recursively compares two maps, handling nested Resolvables,
 // arrays, and sub-maps. Performs bidirectional comparison:
 // 1. expected→actual: all expected keys must exist and match in actual
-// 2. actual→expected: extra keys in actual must be hasProviderDefault in schema
+// 2. actual→expected: extra keys in actual must be hasProviderDefault in schema;
+//    a key the schema does not declare at all only warns (see isUnknownToSchema)
 func compareMap(r testReporter, name string, expected, actual map[string]any, context string, providerDefaults map[string]providerDefault) bool {
 	ok := true
 	// Forward: expected → actual
@@ -1241,17 +1298,23 @@ func compareMap(r testReporter, name string, expected, actual map[string]any, co
 			continue
 		}
 		fieldPath := name + "." + key
-		if !isProviderDefault(fieldPath, providerDefaults) {
-			r.Errorf("Property %s.%s is not expected and not a provider default (%s)", name, key, context)
-			ok = false
+		if isProviderDefault(fieldPath, providerDefaults) {
+			continue
 		}
+		if isUnknownToSchema(fieldPath, providerDefaults) {
+			r.Logf("WARNING: Property %s.%s is returned by the provider but not declared in the schema (%s)", name, key, context)
+			continue
+		}
+		r.Errorf("Property %s.%s is not expected and not a provider default (%s)", name, key, context)
+		ok = false
 	}
 	return ok
 }
 
 // compareProperties compares expected properties against actual properties from inventory.
 // Uses schema hints to allow extra fields marked hasProviderDefault while flagging
-// any other unexpected fields in the actual response.
+// any other unexpected schema fields in the actual response. A property the
+// schema does not declare at all only warns (see isUnknownToSchema).
 func compareProperties(r testReporter, expectedProperties map[string]any, actualResource map[string]any, context string, providerDefaults map[string]providerDefault) bool {
 	hasErrors := false
 
@@ -1365,10 +1428,15 @@ func compareProperties(r testReporter, expectedProperties map[string]any, actual
 		if m, isMap := actualValue.(map[string]any); isMap && len(m) == 0 {
 			continue
 		}
-		if !isProviderDefault(key, providerDefaults) {
-			r.Errorf("Property %s is not expected and not a provider default (%s)", key, context)
-			hasErrors = true
+		if isProviderDefault(key, providerDefaults) {
+			continue
 		}
+		if isUnknownToSchema(key, providerDefaults) {
+			r.Logf("WARNING: Property %s is returned by the provider but not declared in the schema (%s)", key, context)
+			continue
+		}
+		r.Errorf("Property %s is not expected and not a provider default (%s)", key, context)
+		hasErrors = true
 	}
 
 	if !hasErrors {
@@ -1524,7 +1592,13 @@ func runCRUDTest(t *testing.T, tc TestCase, rc *ResultCollector, sweep *provider
 		rc.CRUDFatalf(t, idx, PhaseCreate, "Expected resource should have Properties field")
 	}
 	providerDefaults := extractProviderDefaultPaths(expectedResource)
-	t.Logf("Expected resource type: %s (provider default paths: %d)", actualResourceType, len(providerDefaults))
+	defaultPaths := 0
+	for _, pd := range providerDefaults {
+		if !pd.SchemaOnly {
+			defaultPaths++
+		}
+	}
+	t.Logf("Expected resource type: %s (provider default paths: %d)", actualResourceType, defaultPaths)
 
 	// === Step 2: Wait for plugin to be registered before any commands ===
 	t.Log("Step 2: Waiting for plugin to be registered...")
