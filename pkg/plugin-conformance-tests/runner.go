@@ -1208,9 +1208,9 @@ func compareArrayWithResolvables(r testReporter, key string, expectedArr, actual
 
 // compareMap recursively compares two maps, handling nested Resolvables,
 // arrays, and sub-maps. Performs bidirectional comparison:
-// 1. expected→actual: all expected keys must exist and match in actual
-// 2. actual→expected: extra keys in actual must be hasProviderDefault in schema;
-//    a key the schema does not declare at all only warns (see isUnknownToSchema)
+//  1. expected→actual: all expected keys must exist and match in actual
+//  2. actual→expected: extra keys in actual must be hasProviderDefault in schema;
+//     a key the schema does not declare at all only warns (see isUnknownToSchema)
 func compareMap(r testReporter, name string, expected, actual map[string]any, context string, providerDefaults map[string]providerDefault) bool {
 	ok := true
 	// Forward: expected → actual
