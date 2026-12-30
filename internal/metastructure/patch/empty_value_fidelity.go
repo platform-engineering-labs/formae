@@ -109,6 +109,19 @@ func PreserveEmptyRootFields(schema pkgmodel.Schema) map[string]bool {
 // co-owned collection must reach the diff at whatever depth it lives at, not
 // only at the top level, or the field silently reads as omitted instead of
 // explicitly cleared (see stripNestedEmptyCollectionsExceptPaths).
+// exactEmptyPreservePaths names the paths whose declared empty collection is
+// meaningful at any depth: co-owned collections, and ordered (Array) lists,
+// which a patch overwrites with the declared list, so an empty one clears it.
+func exactEmptyPreservePaths(hints map[string]pkgmodel.FieldHint) map[string]bool {
+	paths := coOwnedFieldPaths(hints)
+	for name, hint := range hints {
+		if hint.UpdateMethod == pkgmodel.FieldUpdateMethodArray {
+			paths[name] = true
+		}
+	}
+	return paths
+}
+
 func coOwnedFieldPaths(hints map[string]pkgmodel.FieldHint) map[string]bool {
 	paths := map[string]bool{}
 	for name, hint := range hints {

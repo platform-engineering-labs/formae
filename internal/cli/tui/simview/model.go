@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -41,7 +42,11 @@ const (
 
 // Options configures the simulation preview model.
 type Options struct {
-	// Message is edited by the apply confirmation after the plan preview. Nil disables the field.
+	// Message is the command message. When set, y opens the message step at the
+	// bottom of the simulation: the full summary plus the editable message,
+	// where enter applies and esc returns to the simulation. Nil means y
+	// confirms directly (the message was given with --message, or none is
+	// collected).
 	Message      *string
 	Kind         Kind
 	Mode         string
@@ -107,6 +112,11 @@ type Model struct {
 	width    int
 	height   int
 	showHelp bool
+
+	// messageStep is the confirm step entered with y when a message is
+	// collected; message edits the command message there.
+	messageStep bool
+	message     textinput.Model
 }
 
 // New builds a simview Model from a Simulation and Options.
@@ -171,6 +181,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		vpH := max(m.height-simviewChromeLines, 1)
 		m.vp = viewport.New(m.width, vpH)
+		if m.messageStep {
+			// Rebuild the field at the new width, keeping its text and cursor.
+			// The field only recomputes its visible window when the cursor
+			// leaves it, so changing Width in place can leave the whole text
+			// shown on a narrower terminal.
+			value, pos := m.message.Value(), m.message.Position()
+			m.message = newMessageInput(m.th, value, m.messageWidth())
+			m.message.SetCursor(pos)
+			focus := m.message.Focus()
+			return m, focus
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -178,6 +199,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Type == tea.KeyCtrlC {
 			m.decision = DecisionAborted
 			return m, tea.Quit
+		}
+
+		// Message step: every key edits the message except enter (apply) and
+		// esc (back to the simulation), so y, n, q and ? are plain text here.
+		if m.messageStep {
+			switch msg.Type {
+			case tea.KeyEnter:
+				*m.opts.Message = m.message.Value()
+				m.decision = DecisionConfirmed
+				return m, tea.Quit
+			case tea.KeyEsc:
+				m.messageStep = false
+				m.message.Blur()
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.message, cmd = m.message.Update(msg)
+			return m, cmd
 		}
 
 		// Ack screen: only enter (proceed) and q/esc (abort).
@@ -221,9 +260,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.decision = DecisionAborted
 			return m, tea.Quit
 		}
-		// y confirms — unless SimulateOnly (then y is a no-op).
+		// y confirms — unless SimulateOnly (then y is a no-op). When a message is
+		// collected, y opens the message step instead and enter there applies.
 		if msg.String() == "y" {
 			if !m.opts.SimulateOnly {
+				if m.opts.Message != nil {
+					m.message = newMessageInput(m.th, *m.opts.Message, m.messageWidth())
+					m.messageStep = true
+					focus := m.message.Focus()
+					return m, focus
+				}
 				m.decision = DecisionConfirmed
 				return m, tea.Quit
 			}
@@ -326,9 +372,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+
+	default:
+		// Cursor blink and other input messages belong to the message field.
+		if m.messageStep {
+			var cmd tea.Cmd
+			m.message, cmd = m.message.Update(msg)
+			return m, cmd
+		}
 	}
 
 	return m, nil
+}
+
+// messageWidth is the visible width of the message field, kept on the model so
+// the field scrolls long text instead of running past the terminal edge.
+func (m Model) messageWidth() int {
+	return max(m.width-lipgloss.Width("Message: ")-6, 1)
+}
+
+// newMessageInput builds the message field of the message step, prefilled with
+// the current (suggested or previously edited) message.
+func newMessageInput(th *theme.Theme, value string, width int) textinput.Model {
+	ti := textinput.New()
+	// Width first: SetValue and CursorEnd compute the visible window from it.
+	ti.Width = width
+	ti.Prompt = "Message: "
+	ti.PromptStyle = lipgloss.NewStyle().Foreground(th.Palette.TextPrimary).Bold(true)
+	ti.TextStyle = lipgloss.NewStyle().Foreground(th.Palette.TextPrimary)
+	ti.Cursor.Style = lipgloss.NewStyle().Foreground(th.Palette.SecondaryAccent)
+	ti.Placeholder = "optional"
+	ti.PlaceholderStyle = lipgloss.NewStyle().Foreground(th.Palette.TextSubtle)
+	ti.SetValue(value)
+	ti.CursorEnd()
+	return ti
 }
 
 // View implements tea.Model and produces exactly m.height lines.
@@ -437,7 +514,13 @@ func (m Model) viewPreview() string {
 		lines = append(lines, "")
 	}
 	if len(lines) > m.height {
-		lines = lines[:m.height]
+		if m.messageStep {
+			// The message step is the decision itself: on a terminal too short
+			// for everything, keep the summary, field and keys, not the header.
+			lines = lines[len(lines)-m.height:]
+		} else {
+			lines = lines[:m.height]
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -573,11 +656,50 @@ func (m Model) renderFooter() string {
 		return m.renderSimulateBar() + "\n" + components.FooterBar(m.th, m.width, simulateFooterHints(), "")
 	}
 
+	if m.messageStep {
+		return m.renderMessageStep()
+	}
+
 	// A confirm is required: draw a prominent, full-width confirm bar (attention
 	// colour) directly above the standard key-hint footer. The bar carries the
 	// operation summary and the y/n call to action; the footer keeps only
 	// navigation hints (no redundant "y: confirm").
 	return m.renderConfirmBar() + "\n" + components.FooterBar(m.th, m.width, footerHints(), "")
+}
+
+// renderMessageStep renders the bottom of the simulation after y when a message
+// is collected: the full operation summary, wrapped rather than truncated so
+// what the command will do is always readable, then the message field, then
+// the keys that finish the decision.
+func (m Model) renderMessageStep() string {
+	bg := confirmBarBg(m.th, m.groups)
+	barStyle := lipgloss.NewStyle().
+		Background(bg).
+		Foreground(lipgloss.AdaptiveColor{Light: "#1A1A1A", Dark: "#1A1A1A"}).
+		Bold(true).
+		Width(m.width)
+	hints := []components.KeyHint{
+		{Key: "enter", Desc: "apply"},
+		{Key: "esc", Desc: "back"},
+	}
+	if m.opts.Kind == KindDestroy {
+		hints[0].Desc = "destroy"
+	}
+	// No "?: help" here: every key but enter and esc is text in the message.
+	footer := components.FooterBarWithoutHelp(m.th, m.width, hints)
+	summaryLines := strings.Split(wrapBreakingWords(m.planSummary(), max(m.width-4, 1)), "\n")
+	// The field and keys always stay visible. On a terminal too short for the
+	// whole summary, show its beginning and mark that it continues rather than
+	// cutting it silently.
+	if room := max(m.height-1-(strings.Count(footer, "\n")+1), 1); len(summaryLines) > room {
+		summaryLines = summaryLines[:room]
+		summaryLines[room-1] = components.Truncate(summaryLines[room-1]+" …", max(m.width-4, 1))
+	}
+	var bar []string
+	for _, line := range summaryLines {
+		bar = append(bar, barStyle.Render("  "+line))
+	}
+	return strings.Join(bar, "\n") + "\n  " + m.message.View() + "\n" + footer
 }
 
 // confirmBarBg resolves the confirmation bar's background color from the
@@ -627,7 +749,7 @@ func (m Model) renderSimulateBar() string {
 // cascading destroys the cascade count is made explicit (the full "why" stays
 // in the body warning panel).
 func (m Model) planSummary() string {
-	summary := "Review the plan above"
+	summary := "Review the simulation above"
 	if raw := components.PromptForOperations(m.th, &m.cmd); raw != "" {
 		stripped := ansiEscape.ReplaceAllString(raw, "")
 		s := strings.SplitN(stripped, "\n\n", 2)[0]
@@ -753,4 +875,19 @@ func modelColToDataCol(col int) int {
 		return 3
 	}
 	return 0
+}
+
+// wrapBreakingWords wraps like wrapText but also splits a word longer than a
+// row across rows, so every row fits and nothing of the text is cut.
+func wrapBreakingWords(text string, maxWidth int) string {
+	var words []string
+	for _, w := range strings.Fields(text) {
+		r := []rune(w)
+		for len(r) > maxWidth {
+			words = append(words, string(r[:maxWidth]))
+			r = r[maxWidth:]
+		}
+		words = append(words, string(r))
+	}
+	return wrapText(strings.Join(words, " "), maxWidth)
 }

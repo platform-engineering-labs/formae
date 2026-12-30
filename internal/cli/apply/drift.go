@@ -244,6 +244,9 @@ func confirmAndSubmitResolution(a *app.App, th *theme.Theme, opts *ApplyOptions,
 	if real.Simulation.Command.State == "Success" || real.Simulation.Command.State == "Failed" {
 		fmt.Printf("Command %s: %s\n", real.CommandID, real.Simulation.Command.State)
 	} else {
+		// Printed on the normal screen before the watch view takes the
+		// alternate screen, so it is still there when the view closes.
+		fmt.Printf("\n%s\n", components.SessionStarted(th, real.CommandID, &real.Simulation.Command))
 		finished, err := launchWatch(a, real.CommandID)
 		if err != nil {
 			return err
@@ -252,6 +255,7 @@ func confirmAndSubmitResolution(a *app.App, th *theme.Theme, opts *ApplyOptions,
 			printAsyncNotice(real.CommandID)
 			return nil
 		}
+		printSessionOutcome(a, real.CommandID)
 	}
 	if opts.Resolution != nil {
 		printRecordedGuidance(a, real.CommandID)

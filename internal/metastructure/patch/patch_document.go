@@ -217,7 +217,7 @@ func generatePatch(document []byte, patch []byte, storedEnvelopes []byte, desire
 	// depth it lives at — the same treatment preserveRoots already gives an
 	// unnested preserveEmptyValues field, narrowed to the path itself rather
 	// than its whole subtree.
-	patchOps, err := createPatchDocument(flattenedDocument, flattenedPatch, schema.Fields, requiredOnUpdateFields, schema.HasProviderDefault(), entitySetProviderDefaultsFromHints(schema.Hints), collections, defaultIgnoredFields, strategy, keepFields, preserveRoots, coOwnedFieldPaths(schema.Hints))
+	patchOps, err := createPatchDocument(flattenedDocument, flattenedPatch, schema.Fields, requiredOnUpdateFields, schema.HasProviderDefault(), entitySetProviderDefaultsFromHints(schema.Hints), collections, defaultIgnoredFields, strategy, keepFields, preserveRoots, exactEmptyPreservePaths(schema.Hints))
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to create patch document: %w", err)
 	}
@@ -340,7 +340,7 @@ func createPatchDocument(document []byte, patch []byte, schemaFields []string, r
 	// collections with many default elements (e.g., ~22 LoadBalancer attributes). Including all of
 	// them in the patch can exceed API limits. By stripping unmatched elements before comparison,
 	// only user-specified elements are included in the patch.
-	documentFiltered, err := removeProviderDefaultEntitySetElements(documentWithoutProviderDefaults, patchWithSchemaFieldsOnly, entitySetProviderDefaults)
+	documentFiltered, filteredPositionsByField, err := removeProviderDefaultEntitySetElementsWithPositions(documentWithoutProviderDefaults, patchWithSchemaFieldsOnly, entitySetProviderDefaults)
 	if err != nil {
 		return nil, err
 	}
@@ -373,6 +373,12 @@ func createPatchDocument(document []byte, patch []byte, schemaFields []string, r
 	patchDoc, err := jsonpatch.CreatePatch(cleanedDocument, cleanedDesired, collections, ignoredFields, strategy)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JSON patch: %w", err)
+	}
+
+	// The ops address the filtered document; address them to the real one.
+	patchDoc, err = readdressFilteredEntitySetOps(patchDoc, filteredPositionsByField)
+	if err != nil {
+		return nil, err
 	}
 
 	return patchDoc, nil
@@ -709,18 +715,35 @@ func stripProviderDefaultInArrayElem(elem map[string]any, path []string) {
 // omit case), and an explicit empty array is a user-initiated clear: live
 // entries stay in the document so the diff emits a remove per entry.
 func removeProviderDefaultEntitySetElements(document []byte, patch []byte, entitySetProviderDefaults map[string]string) ([]byte, error) {
+	filtered, _, err := removeProviderDefaultEntitySetElementsWithPositions(document, patch, entitySetProviderDefaults)
+	return filtered, err
+}
+
+// filteredPositions records, for one filtered entity-set field, the position
+// each kept element had in the unfiltered document and the unfiltered length.
+type filteredPositions struct {
+	kept        []int
+	originalLen int
+}
+
+// removeProviderDefaultEntitySetElementsWithPositions is
+// removeProviderDefaultEntitySetElements that also returns, per filtered
+// field, where each kept element sat in the unfiltered document, so the ops
+// diffed against the filtered document can be addressed to the real one.
+func removeProviderDefaultEntitySetElementsWithPositions(document []byte, patch []byte, entitySetProviderDefaults map[string]string) ([]byte, map[string]filteredPositions, error) {
 	if len(entitySetProviderDefaults) == 0 {
-		return document, nil
+		return document, nil, nil
 	}
+	positions := map[string]filteredPositions{}
 
 	var docMap map[string]any
 	if err := json.Unmarshal(document, &docMap); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal document: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal document: %w", err)
 	}
 
 	var patchMap map[string]any
 	if err := json.Unmarshal(patch, &patchMap); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal patch: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal patch: %w", err)
 	}
 
 	for field, indexKey := range entitySetProviderDefaults {
@@ -759,27 +782,33 @@ func removeProviderDefaultEntitySetElements(document []byte, patch []byte, entit
 
 		// Filter document array to only keep elements with matching keys
 		filtered := make([]any, 0, len(patchArr))
-		for _, elem := range docArr {
+		var kept []int
+		for i, elem := range docArr {
 			if elemMap, ok := elem.(map[string]any); ok {
 				if keyVal, ok := elemMap[indexKey]; ok {
 					if _, exists := desiredKeys[fmt.Sprintf("%v", keyVal)]; exists {
 						filtered = append(filtered, elem)
+						kept = append(kept, i)
 					}
 					continue
 				}
 			}
 			// Keep elements we can't match on (no key field)
 			filtered = append(filtered, elem)
+			kept = append(kept, i)
 		}
 		docMap[field] = filtered
+		if len(kept) != len(docArr) {
+			positions[field] = filteredPositions{kept: kept, originalLen: len(docArr)}
+		}
 	}
 
 	serialized, err := json.Marshal(docMap)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return serialized, nil
+	return serialized, positions, nil
 }
 
 // fieldExistsInMap checks if a field at the given path exists in a nested map structure.
@@ -1184,12 +1213,25 @@ func onlyForceResentNoops(ops []jsonpatch.JsonPatchOperation, originalDocument [
 // at that path — i.e. the op exists solely because createPatchDocument strips
 // requiredOnUpdate fields from the document side to guarantee they ride along
 // in a genuine update, not because the field's value actually changed.
+//
+// In patch mode an ordered collection is replaced whole, so a requiredOnUpdate
+// field inside one rides along as a "replace" of the enclosing collection. That
+// replace is a no-op too when its value equals what originalDocument held.
 func isForceResentNoop(op jsonpatch.JsonPatchOperation, originalDocument []byte, requiredOnUpdateFields []string) bool {
-	if op.Operation != "add" || len(requiredOnUpdateFields) == 0 {
+	if len(requiredOnUpdateFields) == 0 {
 		return false
 	}
 	path := cleanPath(op.Path)
-	if !pathMatchesFieldThroughArrays(path, requiredOnUpdateFields) {
+	switch op.Operation {
+	case "add":
+		if !pathMatchesFieldThroughArrays(path, requiredOnUpdateFields) {
+			return false
+		}
+	case "replace":
+		if !pathEnclosesFieldThroughArrays(path, requiredOnUpdateFields) {
+			return false
+		}
+	default:
 		return false
 	}
 	gjsonPath := strings.ReplaceAll(path, "/", ".")
@@ -1239,6 +1281,32 @@ func matchesFieldThroughArrays(pathSegments, fieldSegments []string) bool {
 		fi++
 	}
 	return fi == len(fieldSegments)
+}
+
+// pathEnclosesFieldThroughArrays reports whether path addresses a value that
+// strictly contains one of fields (for instance "/Items" for "Items.Token"),
+// with array indices in path transparent as in pathMatchesFieldThroughArrays.
+func pathEnclosesFieldThroughArrays(path string, fields []string) bool {
+	pathSegments := strings.Split(path, "/")
+	for _, field := range fields {
+		fieldSegments := strings.Split(field, ".")
+		fi := 0
+		matched := true
+		for _, segment := range pathSegments {
+			if isArrayIndexSegment(segment) {
+				continue
+			}
+			if fi >= len(fieldSegments) || segment != fieldSegments[fi] {
+				matched = false
+				break
+			}
+			fi++
+		}
+		if matched && fi < len(fieldSegments) {
+			return true
+		}
+	}
+	return false
 }
 
 // isArrayIndexSegment reports whether a JSON Pointer path segment is a
@@ -2048,4 +2116,86 @@ func flattenAndResolveRefs(document []byte, patch []byte, storedEnvelopes []byte
 	}
 
 	return currentRes, modRes, nil
+}
+
+// readdressFilteredEntitySetOps rewrites list positions in ops diffed against
+// a document whose provider-default entity sets were filtered, so they address
+// the unfiltered document the plugin and the stored prior hold. Without it, an
+// op for the second declared member lands on whatever member sits at that
+// position in the real list. Ops are replayed in order, because an add or a
+// remove shifts the real positions of everything after it.
+func readdressFilteredEntitySetOps(ops []jsonpatch.JsonPatchOperation, positions map[string]filteredPositions) ([]jsonpatch.JsonPatchOperation, error) {
+	if len(positions) == 0 {
+		return ops, nil
+	}
+	type tracked struct {
+		cur    []int // real position of each filtered element, in filtered order
+		curLen int   // real list length
+	}
+	state := make(map[string]*tracked, len(positions))
+	for field, p := range positions {
+		state[field] = &tracked{cur: append([]int(nil), p.kept...), curLen: p.originalLen}
+	}
+	for i, op := range ops {
+		parts := strings.SplitN(strings.TrimPrefix(op.Path, "/"), "/", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		field := strings.ReplaceAll(strings.ReplaceAll(parts[0], "~1", "/"), "~0", "~")
+		st, ok := state[field]
+		if !ok {
+			continue
+		}
+		if parts[1] == "-" {
+			if len(parts) == 2 && op.Operation == "add" {
+				st.cur = append(st.cur, st.curLen)
+				st.curLen++
+			}
+			continue
+		}
+		n, err := strconv.Atoi(parts[1])
+		if err != nil || n < 0 || n > len(st.cur) {
+			return nil, fmt.Errorf("patch op %s %s addresses no element of the filtered %s", op.Operation, op.Path, field)
+		}
+		whole := len(parts) == 2
+		var real int
+		switch {
+		case whole && op.Operation == "add":
+			if n == len(st.cur) {
+				real = st.curLen
+			} else {
+				real = st.cur[n]
+			}
+			for j := range st.cur {
+				if st.cur[j] >= real {
+					st.cur[j]++
+				}
+			}
+			st.cur = append(st.cur[:n], append([]int{real}, st.cur[n:]...)...)
+			st.curLen++
+		case whole && op.Operation == "remove":
+			if n == len(st.cur) {
+				return nil, fmt.Errorf("patch op remove %s is past the end of the filtered %s", op.Path, field)
+			}
+			real = st.cur[n]
+			st.cur = append(st.cur[:n:n], st.cur[n+1:]...)
+			for j := range st.cur {
+				if st.cur[j] > real {
+					st.cur[j]--
+				}
+			}
+			st.curLen--
+		default:
+			if n == len(st.cur) {
+				return nil, fmt.Errorf("patch op %s %s is past the end of the filtered %s", op.Operation, op.Path, field)
+			}
+			real = st.cur[n]
+		}
+		rest := ""
+		if len(parts) == 3 {
+			rest = "/" + parts[2]
+		}
+		ops[i].Path = "/" + parts[0] + "/" + strconv.Itoa(real) + rest
+	}
+	return ops, nil
 }

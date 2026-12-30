@@ -426,10 +426,10 @@ func TestStateModel_CheckModelVsInventory_PropertiesAndType(t *testing.T) {
 
 // A patch is not a reconcile: the agent computes a per-field diff against the
 // current resource, so the model's patch prediction must apply the same field
-// semantics instead of storing the drawn properties verbatim. An empty array
-// means "not specified" (the agent strips empty arrays), set-typed fields are
-// additive, entity-set fields upsert by their key field, array-typed fields
-// replace wholesale, and scalars replace.
+// semantics instead of storing the drawn properties verbatim. An empty set or
+// entity-set array means "not specified", set-typed fields are additive,
+// entity-set fields upsert by their key field, array-typed (ordered) fields
+// become the declared list, an empty one included, and scalars replace.
 func TestStateModel_PatchPredictionAppliesFieldSemantics(t *testing.T) {
 	model := NewStateModel(1, 3)
 	model.ApplyCreated(0, []int{0}, `{"Name":"res-stack-0-a","Value":"v1","SetTags":["alpha","beta"],"EntityTags":[{"Key":"env","Value":"a"},{"Key":"team","Value":"b"}],"OrderedItems":["first","second"]}`)
@@ -438,9 +438,9 @@ func TestStateModel_PatchPredictionAppliesFieldSemantics(t *testing.T) {
 	resolved := model.ResolvePatchPropertiesForResources(0, []int{0}, patch, "")
 
 	assert.JSONEq(t,
-		`{"Name":"res-stack-0-a","Value":"v2","SetTags":["alpha","beta","gamma"],"EntityTags":[{"Key":"env","Value":"c"},{"Key":"team","Value":"b"}],"OrderedItems":["first","second"]}`,
+		`{"Name":"res-stack-0-a","Value":"v2","SetTags":["alpha","beta","gamma"],"EntityTags":[{"Key":"env","Value":"c"},{"Key":"team","Value":"b"}],"OrderedItems":[]}`,
 		resolved[0],
-		"scalar replaces, set unions, entity-set upserts by Key, empty array keeps current")
+		"scalar replaces, set unions, entity-set upserts by Key, ordered list becomes the declared one")
 }
 
 // A patch whose fields are all no-ops against the current resource must
@@ -1287,19 +1287,18 @@ func TestCorrectModelFromCommandOutcome_UpdateChangingIdentityIsViolation(t *tes
 }
 
 // The patch prediction for an array-typed field must mirror the agent's
-// EnsureExists semantics: a patch never removes array elements. A desired
-// array no shorter than the current one converges element-wise onto the
-// desired value, while a shorter one leaves the current elements in place and
-// appends only the desired elements not already present.
-func TestMergePatchProperties_ArrayFieldNeverRemovesElements(t *testing.T) {
+// Patch overwrites an ordered (Array) list whole: the declared list, whatever
+// its length or order, an empty one included, becomes the list.
+func TestMergePatchProperties_ArrayFieldBecomesTheDeclaredList(t *testing.T) {
 	hints := map[string]pkgmodel.FieldHint{
 		"A": {UpdateMethod: pkgmodel.FieldUpdateMethodArray},
 	}
 	cases := []struct{ name, current, patch, want string }{
-		{"removal-only keeps current", `{"A":["a","b","c"]}`, `{"A":["a","b"]}`, `{"A":["a","b","c"]}`},
-		{"equal length converges", `{"A":["a","b","c"]}`, `{"A":["a","X","c"]}`, `{"A":["a","X","c"]}`},
-		{"longer converges", `{"A":["a","b","c"]}`, `{"A":["a","b","c","d"]}`, `{"A":["a","b","c","d"]}`},
-		{"shorter with new element appends it", `{"A":["a","b","c"]}`, `{"A":["X","b"]}`, `{"A":["a","b","c","X"]}`},
+		{"shorter drops the rest", `{"A":["a","b","c"]}`, `{"A":["a","b"]}`, `{"A":["a","b"]}`},
+		{"equal length", `{"A":["a","b","c"]}`, `{"A":["a","X","c"]}`, `{"A":["a","X","c"]}`},
+		{"longer", `{"A":["a","b","c"]}`, `{"A":["a","b","c","d"]}`, `{"A":["a","b","c","d"]}`},
+		{"shorter with a new element", `{"A":["a","b","c"]}`, `{"A":["X","b"]}`, `{"A":["X","b"]}`},
+		{"empty empties", `{"A":["a","b","c"]}`, `{"A":[]}`, `{"A":[]}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1353,4 +1352,114 @@ func TestCorrectModelFromCommandOutcome_UpdateBeforeCreateConfirmsExistence(t *t
 			}
 		})
 	}
+}
+
+// Patch replaces a declared ordered collection whole; an empty declaration
+// keeps the current one.
+func TestStateModel_PatchPredictionOrderedItemsReplaceWhole(t *testing.T) {
+	cases := []struct{ current, patch, want string }{
+		{`["first","second","third"]`, `["x"]`, `["x"]`},
+		{`["first"]`, `["x","y"]`, `["x","y"]`},
+		{`["first","second"]`, `["second","first"]`, `["second","first"]`},
+		{`["first","second"]`, `[]`, `[]`},
+		{`[{"a":1,"b":2},"x"]`, `[{"a":3}]`, `[{"a":3}]`},
+	}
+	for _, c := range cases {
+		model := NewStateModel(1, 3)
+		model.ApplyCreated(0, []int{0}, `{"Name":"res-stack-0-a","Value":"v1","SetTags":[],"EntityTags":[],"OrderedItems":`+c.current+`}`)
+		resolved := model.ResolvePatchPropertiesForResources(0, []int{0},
+			`{"Name":"NAME","Value":"v1","SetTags":[],"EntityTags":[],"OrderedItems":`+c.patch+`}`, "")
+		assert.JSONEq(t, `{"Name":"res-stack-0-a","Value":"v1","SetTags":[],"EntityTags":[],"OrderedItems":`+c.want+`}`, resolved[0],
+			"current %s patched with %s", c.current, c.patch)
+	}
+}
+
+func TestPatchLostData_FlagsMissingFieldsKeysAndMembers(t *testing.T) {
+	predicted := `{"Name":"n","Value":"v2","SetTags":["alpha","beta"],"EntityTags":[{"Key":"env","Value":"a"}],"Labels":{"k":"v"},"OrderedItems":[]}`
+	assert.Empty(t, patchLostData(predicted, predicted))
+	assert.Empty(t, patchLostData(predicted, `{"Name":"n","Value":"other","SetTags":["beta","alpha","gamma"],"EntityTags":[{"Key":"env","Value":"a"}],"Labels":{"k":"x"}}`),
+		"values, order, extra members and an empty predicted collection are not data loss")
+	assert.Equal(t, "/SetTags member \"alpha\"", patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":["beta"],"EntityTags":[{"Key":"env","Value":"a"}],"Labels":{"k":"v"}}`))
+	assert.Equal(t, "/EntityTags", patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":["alpha","beta"],"Labels":{"k":"v"}}`))
+	assert.Equal(t, "/SetTags", patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":null,"EntityTags":[{"Key":"env","Value":"a"}],"Labels":{"k":"v"}}`))
+	assert.Equal(t, "/Labels", patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":["alpha","beta"],"EntityTags":[{"Key":"env","Value":"a"}],"Labels":"x"}`))
+	assert.Equal(t, "the whole document", patchLostData(predicted, `null`))
+	assert.Empty(t, patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":["alpha","beta"],"EntityTags":[{"Key":"env","Value":"a","Extra":"provider"}],"Labels":{"k":"v"}}`),
+		"a member the provider adds a field to is kept")
+	assert.Equal(t, "/Labels/k", patchLostData(predicted, `{"Name":"n","Value":"v2","SetTags":["alpha","beta"],"EntityTags":[{"Key":"env","Value":"a"}],"Labels":{}}`))
+}
+
+// The check runs in the outcome correction of a patch command, only while
+// the slot still holds that command's prediction.
+func TestStateModel_PatchOutcomeLosingDataIsAViolation(t *testing.T) {
+	run := func(reported string, movedSince bool) []Violation {
+		model := NewStateModel(1, 3)
+		model.ApplyCreated(0, []int{0}, `{"Name":"res-stack-0-a","Value":"v1","SetTags":["alpha"],"EntityTags":[],"OrderedItems":[]}`)
+		model.SetNativeID(0, 0, "native-0")
+		snapshots := model.SnapshotResources(0, []int{0})
+		resolved := model.ResolvePatchPropertiesForResources(0, []int{0}, `{"Name":"NAME","Value":"v2","SetTags":["beta"],"EntityTags":[],"OrderedItems":[]}`, "")
+		model.RecordPatchPredictions("cmd-patch", 0, resolved, snapshots)
+		model.ApplyCreatedResolved(0, resolved)
+		if movedSince {
+			model.Resource(0, 0).Properties = `{"Name":"res-stack-0-a","Value":"v3","SetTags":[],"EntityTags":[],"OrderedItems":[]}`
+		}
+		cmd := &apimodel.Command{CommandID: "cmd-patch", State: "Success", ResourceUpdates: []apimodel.ResourceUpdate{{
+			ResourceLabel: "res-stack-0-a", StackName: model.Stack(0).Label, Operation: "update", State: "Success",
+			NativeID: "native-0", Properties: json.RawMessage(reported),
+		}}}
+		correctModelFromCommandOutcome(t, cmd, model, nil, snapshots, map[struct{ stackIdx, slotIdx int }]bool{}, false, nil, nil)
+		return model.PendingViolations
+	}
+	lost := run(`{"Name":"res-stack-0-a","Value":"v2","SetTags":["beta"],"EntityTags":[],"OrderedItems":[]}`, false)
+	require.Len(t, lost, 1)
+	assert.Equal(t, ViolationPatchLostData, lost[0].Kind)
+	assert.Empty(t, run(`{"Name":"res-stack-0-a","Value":"v2","SetTags":["alpha","beta"],"EntityTags":[],"OrderedItems":[]}`, false))
+	assert.Empty(t, run(`{"Name":"res-stack-0-a","Value":"v2","SetTags":["beta"],"EntityTags":[],"OrderedItems":[]}`, true),
+		"a slot another command or sync moved since submission is not checked")
+}
+
+// A declared map merges into the current one, keeping undeclared keys.
+func TestStateModel_PatchPredictionMergesMaps(t *testing.T) {
+	got := mergePatchProperties(`{"Name":"n","Labels":{"a":"1","b":"2"}}`, `{"Name":"n","Labels":{"a":"3"}}`, nil)
+	assert.JSONEq(t, `{"Name":"n","Labels":{"a":"3","b":"2"}}`, got)
+}
+
+// A list nested in an object carries no hint, so the model treats it as a set:
+// the declared members are added and the current ones kept.
+func TestStateModel_PatchPredictionMergesNestedListsAsSets(t *testing.T) {
+	got := mergePatchProperties(`{"Name":"n","Labels":{"tags":["a"]}}`, `{"Name":"n","Labels":{"tags":["b"]}}`, nil)
+	assert.JSONEq(t, `{"Name":"n","Labels":{"tags":["a","b"]}}`, got)
+	assert.Equal(t, "/Labels/tags member \"a\"", patchLostData(got, `{"Name":"n","Labels":{"tags":["b"]}}`))
+}
+
+// Members are paired as a matching, not greedily: each predicted member needs
+// its own containing report.
+func TestPatchLostData_PairsMembersAsAMatching(t *testing.T) {
+	assert.Empty(t, patchLostData(`{"Items":[{"a":1},{"a":1,"b":2}]}`, `{"Items":[{"a":1,"b":2},{"a":1}]}`))
+	assert.Equal(t, `/Items member {"a":1,"b":2}`, patchLostData(`{"Items":[{"a":1},{"a":1,"b":2}]}`, `{"Items":[{"a":1},{"a":1}]}`))
+}
+
+// A keyed member merges with the declared one, keeping its undeclared fields.
+func TestStateModel_PatchPredictionMergesEntityMembers(t *testing.T) {
+	got := mergePatchProperties(`{"Name":"n","EntityTags":[{"Key":"env","Value":"old","Extra":"keep"}]}`,
+		`{"Name":"n","EntityTags":[{"Key":"env","Value":"new"}]}`,
+		map[string]pkgmodel.FieldHint{"EntityTags": {UpdateMethod: pkgmodel.FieldUpdateMethodEntitySet, IndexField: "Key"}})
+	assert.JSONEq(t, `{"Name":"n","EntityTags":[{"Key":"env","Value":"new","Extra":"keep"}]}`, got)
+}
+
+// A patch submitted while another accepted command on the same slot is still
+// pending has no confirmed baseline, so no prediction is recorded for it: the
+// other command may fail and leave state the model never held.
+func TestRecordPatchPredictions_SkipsSlotsWithPendingCommands(t *testing.T) {
+	model := NewStateModel(1, 3)
+	model.ApplyCreated(0, []int{0, 1}, `{"Name":"n","Value":"v1","SetTags":[],"EntityTags":[],"OrderedItems":[]}`)
+	snapshots := model.SnapshotResources(0, []int{0, 1})
+	model.AcceptedCommands = append(model.AcceptedCommands, AcceptedCommand{
+		CommandID: "earlier", RequestedSlots: []ResourceSlotRef{{StackIndex: 0, SlotIndex: 0}},
+	})
+	model.RecordPatchPredictions("patch", 0, map[int]string{0: `{"a":1}`, 1: `{"b":2}`}, snapshots)
+	_, has0 := model.PatchPrediction("patch", 0, 0)
+	_, has1 := model.PatchPrediction("patch", 0, 1)
+	assert.False(t, has0, "slot 0 has a pending earlier command")
+	assert.True(t, has1, "slot 1 has none")
 }

@@ -29,6 +29,7 @@ const (
 	ViolationRenameLabelDriftFromNativeID                      // inventory row's label diverges from the slot's CurrentLabel for the same NativeID (RFC-0041)
 	ViolationRenameIdentityChanged                             // a successful update RU changed the resource's NativeID or KSUID (RFC-0041)
 	ViolationRenameRecreatedResource                           // a renamed slot was fulfilled by a create — rename must be an in-place update (RFC-0041)
+	ViolationPatchLostData                                     // a successful patch update reported properties without something the patch keeps
 )
 
 // Violation describes a single invariant violation.

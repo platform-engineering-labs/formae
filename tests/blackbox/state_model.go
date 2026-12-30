@@ -9,6 +9,7 @@ package blackbox
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -99,6 +100,11 @@ type StateModel struct {
 	// model from command outcomes (e.g. an update RU that changed a
 	// resource's identity). Drained and asserted by AssertAllInvariants.
 	PendingViolations []Violation
+	// PatchPredictions maps a patch command ID to the properties the model
+	// predicted, at submission, for each slot the command updates
+	// ("stackIdx:slotIdx" → properties). The outcome correction checks the
+	// reported properties against them before adopting what the agent reports.
+	PatchPredictions map[string]map[string]string
 	// DriftExcludedStacks marks stacks whose resources are no longer valid
 	// drift targets this iteration: a canceled changeset can leave its
 	// resources registered as in-progress with the synchronizer for an
@@ -821,7 +827,16 @@ func mergePatchProperties(currentJSON, patchJSON string, hints map[string]pkgmod
 	for k, v := range patch {
 		arr, isArr := v.([]any)
 		if !isArr {
-			merged[k] = v
+			// A declared map merges into the current one key by key, as
+			// patch keeps undeclared keys; a scalar replaces.
+			merged[k] = mergeDeclaredValue(merged[k], v)
+			continue
+		}
+		if hints[k].UpdateMethod == pkgmodel.FieldUpdateMethodArray {
+			// Patch replaces an ordered collection whole, an empty one
+			// included: its order is part of the value and its items have no
+			// identity to merge by.
+			merged[k] = arr
 			continue
 		}
 		if len(arr) == 0 {
@@ -829,16 +844,6 @@ func mergePatchProperties(currentJSON, patchJSON string, hints map[string]pkgmod
 		}
 		cur, _ := merged[k].([]any)
 		switch hints[k].UpdateMethod {
-		case pkgmodel.FieldUpdateMethodArray:
-			// EnsureExists never removes array elements: a desired array no
-			// shorter than the current one converges element-wise onto the
-			// desired value, while a shorter one leaves the current elements
-			// in place and appends only the elements not already present.
-			if len(arr) >= len(cur) {
-				merged[k] = arr
-			} else {
-				merged[k] = unionByValue(cur, arr)
-			}
 		case pkgmodel.FieldUpdateMethodEntitySet:
 			merged[k] = upsertByEntityKey(cur, arr, hints[k].IndexField)
 		default:
@@ -901,7 +906,8 @@ func upsertByEntityKey(current, patch []any, keyField string) []any {
 		}
 		for _, p := range patch {
 			if pk, ok := keyOf(p); ok && pk == ek {
-				out[i] = p
+				// Patch keeps the member's undeclared fields.
+				out[i] = mergeDeclaredValue(out[i], p)
 				usedKeys[pk] = true
 			}
 		}
@@ -1103,4 +1109,217 @@ func (m *StateModel) ComputeAffectedStacks(stackIndex int, resourceIDs []int, on
 	}
 	sort.Ints(result)
 	return result
+}
+
+// RecordPatchPredictions keeps, for a patch command, the properties predicted
+// for each slot that already existed when the command was submitted and whose
+// state no other pending command can still change: those slots are updates,
+// whose outcome must keep what the patch keeps.
+func (m *StateModel) RecordPatchPredictions(commandID string, stackIndex int, predicted map[int]string, snapshots []ResourceSnapshot) {
+	existed := make(map[int]bool, len(snapshots))
+	for _, s := range snapshots {
+		if s.StackIndex == stackIndex && s.State == StateExists {
+			existed[s.SlotIndex] = true
+		}
+	}
+	// A slot another accepted, not yet folded command also touches has an
+	// unconfirmed baseline: that command may fail, and the patch then lands on
+	// state the model never held. A reconcile touches its whole stack.
+	unconfirmed := make(map[int]bool)
+	for _, ac := range m.AcceptedCommands {
+		if ac.CommandID == commandID {
+			continue
+		}
+		for _, ref := range ac.RequestedSlots {
+			if ref.StackIndex == stackIndex {
+				unconfirmed[ref.SlotIndex] = true
+			}
+		}
+		if ac.IsReconcile && len(ac.Snapshots) > 0 && ac.Snapshots[0].StackIndex == stackIndex {
+			for id := range existed {
+				unconfirmed[id] = true
+			}
+		}
+	}
+	for id, props := range predicted {
+		if !existed[id] || unconfirmed[id] {
+			continue
+		}
+		if m.PatchPredictions == nil {
+			m.PatchPredictions = make(map[string]map[string]string)
+		}
+		if m.PatchPredictions[commandID] == nil {
+			m.PatchPredictions[commandID] = make(map[string]string)
+		}
+		m.PatchPredictions[commandID][slotKeyString(stackIndex, id)] = props
+	}
+}
+
+// PatchPrediction returns the properties a patch command was predicted to
+// leave on a slot, when it recorded one.
+func (m *StateModel) PatchPrediction(commandID string, stackIndex, slotIndex int) (string, bool) {
+	props, ok := m.PatchPredictions[commandID][slotKeyString(stackIndex, slotIndex)]
+	return props, ok
+}
+
+// patchLostData names the first thing the predicted patch outcome keeps that
+// the reported properties lack: a field, a map key or a collection member. It
+// checks presence only: scalar fields and list order are not compared, and a
+// collection member counts as kept when a reported member holds everything it
+// predicts (a provider may add fields). Empty means nothing is lost.
+func patchLostData(predictedJSON, reportedJSON string) string {
+	var predicted, reported any
+	if json.Unmarshal([]byte(predictedJSON), &predicted) != nil || json.Unmarshal([]byte(reportedJSON), &reported) != nil {
+		return ""
+	}
+	return lostUnder("", predicted, reported)
+}
+
+func lostUnder(path string, predicted, reported any) string {
+	switch p := predicted.(type) {
+	case map[string]any:
+		r, ok := reported.(map[string]any)
+		if !ok {
+			// A null or differently typed report keeps none of a non-empty
+			// predicted map.
+			return lostWhole(path, p)
+		}
+		keys := make([]string, 0, len(p))
+		for k := range p {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			pv := p[k]
+			if isEmptyCollection(pv) {
+				continue
+			}
+			rv, has := r[k]
+			if !has {
+				return path + "/" + k
+			}
+			if lost := lostUnder(path+"/"+k, pv, rv); lost != "" {
+				return lost
+			}
+		}
+	case []any:
+		r, ok := reported.([]any)
+		if !ok {
+			return lostWhole(path, p)
+		}
+		if unmatched := unmatchedMember(p, r); unmatched >= 0 {
+			b, _ := json.Marshal(p[unmatched])
+			return fmt.Sprintf("%s member %s", path, b)
+		}
+	}
+	return ""
+}
+
+func isEmptyCollection(v any) bool {
+	switch n := v.(type) {
+	case []any:
+		return len(n) == 0
+	case map[string]any:
+		return len(n) == 0
+	}
+	return false
+}
+
+// mergeDeclaredValue predicts patching a value with a declared one: objects
+// merge key by key, keeping the current object's undeclared keys; a nested
+// list carries no hint, so it is a set and gains the declared members it
+// lacks; anything else is replaced by the declared value.
+func mergeDeclaredValue(current, declared any) any {
+	if dl, ok := declared.([]any); ok {
+		if cl, ok := current.([]any); ok {
+			return unionByValue(cl, dl)
+		}
+		return declared
+	}
+	c, cok := current.(map[string]any)
+	d, dok := declared.(map[string]any)
+	if !cok || !dok {
+		return declared
+	}
+	out := make(map[string]any, len(c)+len(d))
+	for k, v := range c {
+		out[k] = v
+	}
+	for k, v := range d {
+		out[k] = mergeDeclaredValue(c[k], v)
+	}
+	return out
+}
+
+// lostWhole names a non-empty predicted collection the report does not hold
+// as a collection at all.
+func lostWhole(path string, predicted any) string {
+	if isEmptyCollection(predicted) {
+		return ""
+	}
+	if path == "" {
+		return "the whole document"
+	}
+	return path
+}
+
+// memberContains reports whether a reported collection member holds the
+// predicted one: equal scalars, every predicted key of an object (recursively)
+// and every predicted member of a list.
+func memberContains(predicted, reported any) bool {
+	switch p := predicted.(type) {
+	case map[string]any:
+		r, ok := reported.(map[string]any)
+		if !ok {
+			return false
+		}
+		for k, pv := range p {
+			if isEmptyCollection(pv) {
+				continue
+			}
+			rv, has := r[k]
+			if !has || !memberContains(pv, rv) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		r, ok := reported.([]any)
+		if !ok {
+			return false
+		}
+		return unmatchedMember(p, r) < 0
+	}
+	return reflect.DeepEqual(predicted, reported)
+}
+
+// unmatchedMember pairs each predicted member with a distinct reported member
+// that contains it, as a maximum bipartite matching (a greedy first match can
+// pair a member with a report another member needed). It returns the index of
+// a predicted member left unpaired, or -1 when every one is paired.
+func unmatchedMember(predicted, reported []any) int {
+	pairedTo := make([]int, len(reported))
+	for i := range pairedTo {
+		pairedTo[i] = -1
+	}
+	var try func(p int, seen []bool) bool
+	try = func(p int, seen []bool) bool {
+		for r := range reported {
+			if seen[r] || !memberContains(predicted[p], reported[r]) {
+				continue
+			}
+			seen[r] = true
+			if pairedTo[r] < 0 || try(pairedTo[r], seen) {
+				pairedTo[r] = p
+				return true
+			}
+		}
+		return false
+	}
+	for p := range predicted {
+		if !try(p, make([]bool, len(reported))) {
+			return p
+		}
+	}
+	return -1
 }

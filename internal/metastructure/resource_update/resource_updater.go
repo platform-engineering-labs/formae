@@ -5,6 +5,7 @@
 package resource_update
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -255,6 +256,13 @@ type ResourceUpdateData struct {
 	// function records the state it represents here so a terminal failure can
 	// be attributed to the step that actually failed.
 	stage gen.Atom
+
+	// priorBeforeRead is the prior the planned patch was derived against,
+	// taken as the pre-update Read starts. The Read replaces PriorState with
+	// what the provider returns, which may list keyed members in another
+	// order without counting as a change; a patch-mode update re-derives its
+	// patch when it does, so list positions address the state it will write.
+	priorBeforeRead json.RawMessage
 }
 
 func (r *ResourceUpdater) Init(args ...any) (statemachine.StateMachineSpec[ResourceUpdateData], error) {
@@ -452,6 +460,10 @@ func start(from gen.PID, state gen.Atom, data ResourceUpdateData, message StartR
 
 func synchronize(state gen.Atom, data ResourceUpdateData, proc gen.Process) (gen.Atom, ResourceUpdateData, []statemachine.Action, error) {
 	data.stage = state
+	// Only the first Read: a retried one finds PriorState already replaced.
+	if data.priorBeforeRead == nil {
+		data.priorBeforeRead = append(json.RawMessage{}, data.resourceUpdate.PriorState.Properties...)
+	}
 	// When a resource's target has been deleted (e.g., unmanaged resources
 	// orphaned after a destroy), the target config will be nil. We can't
 	// call the plugin without a target config, so short-circuit to NotFound.
@@ -917,6 +929,25 @@ func update(state gen.Atom, data ResourceUpdateData, proc gen.Process) (gen.Atom
 	// resource. Only this copy changes; DesiredState.Properties stays the
 	// durable record of the stored hash.
 	desiredForPlugin := data.resourceUpdate.DesiredState
+	// In patch mode the declaration names only what changes, so it is not the
+	// full desired document the plugin contract promises. Send the prior with
+	// the patch applied instead, the state a plugin applying PatchDocument ends
+	// with. Only this copy changes; DesiredState.Properties stays declared-only.
+	if data.applyMode == pkgmodel.FormaApplyModePatch {
+		patchModeProperties, err := patch.PatchModeDesiredForWrite(
+			desiredForPlugin.Properties,
+			data.resourceUpdate.PriorState.Properties,
+			desiredForPlugin.PatchDocument,
+			desiredForPlugin.Schema,
+		)
+		if err != nil {
+			proc.Log().Error("failed to build patch-mode desired properties for plugin: %v", err)
+			data.resourceUpdate.FailureReason = updateRequestFailureReason(err)
+			data.resourceUpdate.MarkAsFailed()
+			return StateFinishedWithError, data, nil, nil
+		}
+		desiredForPlugin.Properties = patchModeProperties
+	}
 	// Complete each co-owned collection to its intended post-write value
 	// (declared plus never-owned live members), so DesiredProperties and
 	// PatchDocument tell the plugin the same thing. Only this copy changes;
@@ -1276,6 +1307,28 @@ func handleProgressUpdate(from gen.PID, state gen.Atom, data ResourceUpdateData,
 	return state, data, []statemachine.Action{timeout}, nil
 }
 
+// reDerivePatchAfterRead re-derives a patch-mode update's patch against the
+// prior the pre-update Read left, when that Read changed it. A Read that
+// changes anything the update cares about rejects it, so what remains is a
+// representation the comparison treats as equal, such as keyed members in
+// another order: the planned list positions would address the wrong members,
+// both in PatchDocument and in the DesiredProperties built from it.
+func (data *ResourceUpdateData) reDerivePatchAfterRead() error {
+	if data.applyMode != pkgmodel.FormaApplyModePatch || data.resourceUpdate.Operation != OperationUpdate {
+		return nil
+	}
+	if data.priorBeforeRead == nil || bytes.Equal(data.priorBeforeRead, data.resourceUpdate.PriorState.Properties) {
+		return nil
+	}
+	// An empty planned patch (a label, stack or ownership change, a rotation
+	// no-op) addresses no list position, and update() completes it without
+	// the plugin: re-deriving it could only turn it into a write.
+	if pd := data.resourceUpdate.DesiredState.PatchDocument; len(pd) == 0 || string(pd) == "[]" || string(pd) == "null" {
+		return nil
+	}
+	return data.resourceUpdate.reDerivePatchAfterSubstitution(data.applyMode, "the pre-update read", "")
+}
+
 func nextState(state gen.Atom, data ResourceUpdateData, proc gen.Process) (gen.Atom, ResourceUpdateData, []statemachine.Action, error) {
 	switch state {
 	case StateInitializing:
@@ -1301,6 +1354,17 @@ func nextState(state gen.Atom, data ResourceUpdateData, proc gen.Process) (gen.A
 		}
 		if data.resourceUpdate.RequiresDelete() {
 			return delete(StateDeleting, data, proc)
+		}
+		if err := data.reDerivePatchAfterRead(); err != nil {
+			proc.Log().Error("failed to re-derive the patch after the pre-update read: %v", err)
+			var late LateCreateOnlyChangeError
+			if errors.As(err, &late) {
+				data.resourceUpdate.FailureReason = late.Error()
+			} else {
+				data.resourceUpdate.FailureReason = updateRequestFailureReason(err)
+			}
+			data.resourceUpdate.MarkAsFailed()
+			return StateFinishedWithError, data, nil, nil
 		}
 		return resolve(StateResolving, data, proc)
 	case StateDeleting:

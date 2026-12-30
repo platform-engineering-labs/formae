@@ -87,12 +87,29 @@ var legacyWidth = func(w io.Writer) int {
 	return 100
 }
 
+// finalCommand loads a command's final status; a package-level var so tests
+// can stub it.
+var finalCommand = func(a *app.App, commandID string) (*apimodel.Command, error) {
+	return a.FinalCommand(commandID)
+}
+
+// printSessionOutcome prints how a watched command ended, below the start
+// summary that the watch view left on the normal screen.
+func printSessionOutcome(a *app.App, commandID string) {
+	cmd, err := finalCommand(a, commandID)
+	if err != nil {
+		fmt.Printf("Finished. Check the result with:\n\n  formae command status %s\n", components.CommandMessageText(commandID))
+		return
+	}
+	fmt.Println(components.SessionOutcome(a.Theme(), cmd))
+}
+
 // printAsyncNotice reminds the user how to check on a command that is still
 // running after the watch TUI has closed (the user detached early via
 // q/esc/ctrl+c). Not printed when the watch TUI closed because the command
 // already reached a terminal state.
 func printAsyncNotice(commandID string) {
-	fmt.Printf("\nStill running asynchronously on the agent. Check its status with:\n\n  formae command status %s\n", commandID)
+	fmt.Printf("\nStill running asynchronously on the agent. Check its status with:\n\n  formae command status %s\n", components.CommandMessageText(commandID))
 }
 
 // OnDependents defines the behavior when resources depend on those being deleted.
@@ -283,17 +300,22 @@ func runDestroyInteractive(a *app.App, opts *DestroyOptions) error {
 		return fmt.Errorf("%s", msg)
 	}
 
-	// Watch the command to completion (D4: watch-by-default on TTY path).
+	// Watch the command to completion (D4: watch-by-default on TTY path). The
+	// start summary is printed on the normal screen first, so it is still there
+	// when the watch view (alternate screen) closes.
+	fmt.Printf("\n%s\n", components.SessionStarted(a.Theme(), realRes.CommandID, &realRes.Simulation.Command))
 	finished, err := launchWatch(a, realRes.CommandID)
 	if err != nil {
 		return err
 	}
 
 	// The user detached (q/esc/ctrl+c) before the command reached a terminal
-	// state — remind them how to check on it. When it finished before the TUI
-	// closed, there is nothing more to say.
+	// state — remind them how to check on it. When it finished, print how it
+	// ended below the start summary.
 	if !finished {
 		printAsyncNotice(realRes.CommandID)
+	} else {
+		printSessionOutcome(a, realRes.CommandID)
 	}
 
 	// No post-TUI nag here: the interactive path exits clean.
@@ -423,24 +445,27 @@ func runDestroyLegacy(app *app.App, opts *DestroyOptions) error {
 		return fmt.Errorf("%s", msg)
 	}
 
-	{
-		th := app.Theme()
-		fmt.Printf("\n%s\n", lipgloss.NewStyle().Foreground(th.Palette.Warning).Render("The asynchronous command has started on the formae agent."))
-	}
-
 	// Watch by default on an interactive terminal (this path also serves --yes,
 	// which skips the confirmation but is still an interactive session). Off a
 	// TTY (piped/CI) stay fire-and-forget and print the status hint. Mirrors the
 	// interactive (non --yes) path, which always watches.
 	if isInteractive() {
+		fmt.Printf("\n%s\n", components.SessionStarted(app.Theme(), res.CommandID, &res.Simulation.Command))
 		finished, werr := launchWatch(app, res.CommandID)
 		if werr != nil {
 			return werr
 		}
 		if !finished {
 			printAsyncNotice(res.CommandID)
+		} else {
+			printSessionOutcome(app, res.CommandID)
 		}
 		return nil
+	}
+
+	{
+		th := app.Theme()
+		fmt.Printf("\n%s\n", lipgloss.NewStyle().Foreground(th.Palette.Warning).Render("The asynchronous command has started on the formae agent."))
 	}
 
 	{
